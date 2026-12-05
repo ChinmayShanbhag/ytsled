@@ -1,0 +1,6 @@
+/target/
+/ytsled.db
+/ytsled.db-*
+/ytsled.db.lock
+/transcripts/
+__pycache__/

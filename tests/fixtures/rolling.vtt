@@ -1,0 +1,21 @@
+WEBVTT
+Kind: captions
+Language: en
+
+NOTE This text belongs to a comment
+00:00:00.000 --> 00:00:01.000
+This cue must not appear
+
+intro
+00:00:00.000 --> 00:00:02.000 align:start position:0%
+<v Host>Hello<00:00:00.400><c.colorE5E5E5> world</c></v>
+
+00:00:02.000 --> 00:00:04.200 align:start position:0%
+Hello world.
+<c>Fish &amp; chips</c><00:00:03.200> &lt;3
+
+00:00:04.200 --> 00:00:05.000
+Fish &amp; chips &lt;3
+
+00:00:07.000 --> 00:00:09.000
+Fish &amp; chips &lt;3
