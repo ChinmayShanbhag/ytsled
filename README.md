@@ -6,6 +6,8 @@
 
 ### From crates.io
 
+Once the crate is published on crates.io, install it with Cargo.
+
 ```sh
 cargo install ytsled --locked
 ```
@@ -79,6 +81,10 @@ ytsled clean-subs ./captions --output ./text --format txt
 - `import-archive` imports the IDs in a `yt-dlp` download archive in a single transaction. Imported entries count as completed.
 - `clean-subs` reads VTT and SRT files recursively with Rayon and writes JSONL, plain text, or Markdown.
 
+## Tests
+
+The v0.1.0 CI run passed formatting, Clippy with warnings denied, and all six Rust tests on Windows, Linux, and Apple silicon macOS. The suite covers transactional archive import, rolling-caption deduplication, subtitle export, download retries, and resumed syncs. [CI results](https://github.com/ChinmayShanbhag/ytsled/actions/runs/47569704086)
+
 ## Benchmarks
 
 Build in release mode, then run the standard-library benchmark with Python 3.10 or newer. It generates local fixtures in a temporary directory and prints a Markdown table.
@@ -88,17 +94,19 @@ cargo build --release --locked
 python scripts/bench.py
 ```
 
-The archive baseline scans the yt-dlp archive text once for 10,000 lookup requests. The subtitle baseline is a single-threaded Python cleaner that writes the same JSONL records for the generated fixtures. Peak RAM is the highest resident memory of a measured process. The combined archive row adds import and lookup times and takes the larger of the two memory peaks.
+The archive baseline scans the yt-dlp archive text once for 10,000 lookup requests. The subtitle baseline is a single-threaded Python cleaner that writes the same JSONL records for the generated fixtures. Times include process startup. The combined archive row adds import and lookup times for each trial, and archive peak RAM is the larger of the two process peaks.
 
-| Workload | yt-dlp / Python baseline | ytsled |
-| --- | ---: | ---: |
-| One-time import of 10,000 archive IDs | — | TBD |
-| Lookup time for 10,000 archive IDs | TBD | TBD |
-| Import and lookup time | TBD | TBD |
-| Peak RAM for archive workload | TBD | TBD |
-| Subtitle cleaning time for 5,000 VTT files | TBD | TBD |
-| Subtitle cleaning speed | TBD | TBD |
-| Peak RAM for subtitle cleaning | TBD | TBD |
+The Windows 11 x86-64 run used Python 3.13.3 and three trials. Times are medians, and peak RAM is the maximum across the trials. The Linux x86-64 run used WSL2, Python 3.11.2, and one trial. Both runs reported 20 logical CPUs, used the v0.1.0 release build, and produced matching archive lookup counts and JSONL records.
+
+| Workload | Windows baseline | Windows ytsled | Linux baseline | Linux ytsled |
+| --- | ---: | ---: | ---: | ---: |
+| One-time import of 10,000 archive IDs | n/a | 0.254 s | n/a | 0.068 s |
+| Lookup time for 10,000 archive IDs | 0.306 s | 0.331 s | 0.081 s | 0.085 s |
+| Import and lookup time | 0.306 s | 0.578 s | 0.081 s | 0.153 s |
+| Peak RAM for archive workload | 23.89 MiB | 24.96 MiB | 17.79 MiB | 18.18 MiB |
+| Subtitle cleaning time for 5,000 VTT files | 5.460 s | 1.084 s | 2.950 s | 0.267 s |
+| Subtitle cleaning speed | 916 files/s | 4,614 files/s | 1,695 files/s | 18,718 files/s |
+| Peak RAM for subtitle cleaning | 31.77 MiB | 13.52 MiB | 18.74 MiB | 17.72 MiB |
 
 ## Attribution
 
