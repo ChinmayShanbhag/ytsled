@@ -6,6 +6,8 @@
 *.db.lock
 /transcripts/
 /ytsled_stress_test*/
+/ytsled_v030_test*/
+/.fastembed_cache/
 /assets/demo.gif
 *.part
 __pycache__/

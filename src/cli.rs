@@ -2,6 +2,8 @@ use std::{num::NonZeroUsize, path::PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use crate::wiki::WikiFormat;
+
 #[derive(Parser)]
 #[command(version, about)]
 pub(crate) struct Cli {
@@ -19,7 +21,62 @@ pub(crate) enum Command {
     /// Mark the IDs in a yt-dlp download archive as completed.
     ImportArchive { archive: PathBuf },
     /// Archive a downloaded media file and clean its adjacent subtitles.
-    Ingest { file_path: PathBuf },
+    Ingest {
+        file_path: PathBuf,
+        #[arg(long)]
+        nfo: bool,
+    },
+    /// Search the local transcript index.
+    Search {
+        query: String,
+        #[arg(long)]
+        channel: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        semantic: bool,
+    },
+    /// Serve the local archive to MCP clients over stdio.
+    Mcp,
+    /// Sync and export every source in a watchlist.
+    Watch {
+        #[arg(long, default_value = "ytsled.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        init: bool,
+    },
+    /// Generate media-server NFO metadata from existing .info.json files.
+    ExportNfo { input: PathBuf },
+    /// Export an Obsidian vault or searchable offline HTML.
+    ExportWiki {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, value_enum, default_value = "obsidian")]
+        format: WikiFormat,
+    },
+    /// Print archive coverage, duration, and storage totals.
+    Stats {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report repeated IDs, matching titles and durations, and orphaned sidecars.
+    Dedupe {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, default_value = ".")]
+        input: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Browse the archive in an interactive terminal.
+    Tui {
+        #[arg(long, default_value = "yt-dlp")]
+        yt_dlp: PathBuf,
+        #[arg(long, default_value = "transcripts")]
+        output: PathBuf,
+    },
     /// Clean local VTT and SRT files into transcripts.
     CleanSubs {
         input: PathBuf,
@@ -62,6 +119,10 @@ pub(crate) struct SyncArgs {
     #[arg(long)]
     pub media: bool,
 
+    /// Export media-server metadata.
+    #[arg(long)]
+    pub nfo: bool,
+
     /// Include uploads on or after this many UTC calendar days ago.
     #[arg(long)]
     pub since: Option<u32>,
@@ -73,6 +134,22 @@ pub(crate) struct SyncArgs {
     /// Path to the yt-dlp executable.
     #[arg(long, default_value = "yt-dlp")]
     pub yt_dlp: PathBuf,
+}
+
+impl SyncArgs {
+    pub(crate) fn for_url(url: String) -> Self {
+        Self {
+            url,
+            concurrency: NonZeroUsize::new(8).unwrap_or(NonZeroUsize::MIN),
+            output: PathBuf::from("transcripts"),
+            language: "en".into(),
+            media: false,
+            nfo: false,
+            since: None,
+            max_videos: None,
+            yt_dlp: PathBuf::from("yt-dlp"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]

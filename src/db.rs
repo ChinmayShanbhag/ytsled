@@ -1,12 +1,15 @@
 use std::{
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{BufRead, BufReader},
     path::Path,
     time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use ytsled::transcripts::Transcript;
+
+use crate::metadata::Metadata;
 
 const VIDEOS_SCHEMA: &str = "
     CREATE TABLE videos (
@@ -39,7 +42,7 @@ pub(crate) enum SkipReason {
 }
 
 pub(crate) struct Archive {
-    connection: Connection,
+    pub(crate) connection: Connection,
     _lock: File,
 }
 
@@ -61,7 +64,7 @@ impl Archive {
             .with_context(|| format!("opening archive {}", path.display()))?;
         connection.busy_timeout(Duration::from_secs(5))?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure!(version <= 2, "unsupported archive schema version {version}");
+        ensure!(version <= 3, "unsupported archive schema version {version}");
         if version < 2 {
             let migration = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let existing: bool = migration.query_row(
@@ -83,10 +86,34 @@ impl Archive {
             migration.pragma_update(None, "user_version", 2)?;
             migration.commit().context("migrating the archive")?;
         }
+        if version < 3 {
+            migrate_search(&mut connection)?;
+        }
         Ok(Self {
             connection,
             _lock: lock,
         })
+    }
+
+    pub fn read(path: &Path) -> Result<Connection> {
+        if !path.exists() {
+            drop(Self::open(path)?);
+        }
+        let connect = || -> Result<Connection> {
+            let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .with_context(|| format!("opening archive {}", path.display()))?;
+            connection.busy_timeout(Duration::from_secs(5))?;
+            Ok(connection)
+        };
+        let connection = connect()?;
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version < 3 {
+            drop(connection);
+            drop(Self::open(path)?);
+            return connect();
+        }
+        ensure!(version == 3, "unsupported archive schema version {version}");
+        Ok(connection)
     }
 
     pub fn import_file(&mut self, path: &Path) -> Result<usize> {
@@ -132,7 +159,12 @@ impl Archive {
         cutoff.context("--since is outside the supported date range")
     }
 
-    pub fn stage(&mut self, catalog: Vec<Video>, cutoff: Option<&str>) -> Result<Vec<Video>> {
+    pub fn stage(
+        &mut self,
+        catalog: Vec<Video>,
+        cutoff: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<Vec<Video>> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -155,7 +187,17 @@ impl Archive {
                      OR COALESCE(excluded.upload_date, videos.upload_date) >= ?6 OR ?7)
                  RETURNING upload_date",
             )?;
+            let mut membership = transaction.prepare(
+                "INSERT OR IGNORE INTO source_entries (source, video_id) VALUES (?1, ?2)",
+            )?;
+            let mut location = transaction.prepare(
+                "INSERT INTO video_details (video_id, url) VALUES (?1, ?2)
+                 ON CONFLICT(video_id) DO UPDATE SET url = COALESCE(excluded.url, video_details.url)"
+            )?;
             for mut video in catalog {
+                if let Some(source) = source {
+                    membership.execute(params![source, video.id])?;
+                }
                 let selected = stage
                     .query_row(
                         params![
@@ -172,6 +214,10 @@ impl Archive {
                     .optional()
                     .with_context(|| format!("staging video {}", video.id))?;
                 if let Some(date) = selected {
+                    location.execute(params![
+                        video.id,
+                        (!video.url.is_empty()).then_some(&video.url)
+                    ])?;
                     video.upload_date = date;
                     pending.push(video);
                 }
@@ -254,6 +300,126 @@ impl Archive {
     }
 }
 
+fn migrate_search(connection: &mut Connection) -> Result<()> {
+    let migration = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    migration.execute_batch(
+        "CREATE TABLE video_details (
+            video_id TEXT PRIMARY KEY NOT NULL, url TEXT, metadata TEXT NOT NULL DEFAULT '{}'
+         );
+         CREATE TABLE source_entries (
+            source TEXT NOT NULL, video_id TEXT NOT NULL, PRIMARY KEY(source, video_id)
+         );
+         CREATE TABLE documents (video_id TEXT PRIMARY KEY NOT NULL, transcript TEXT NOT NULL);
+         CREATE TABLE archive_files (
+            video_id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(video_id, path)
+         );
+         CREATE TABLE segment_keys (id INTEGER PRIMARY KEY, video_id TEXT NOT NULL);
+         CREATE INDEX segment_video ON segment_keys(video_id);
+         CREATE VIRTUAL TABLE transcripts_fts USING fts5(
+            video_id UNINDEXED, channel_id UNINDEXED, title, chapter_title, start_sec UNINDEXED,
+            end_sec UNINDEXED, text, tokenize='unicode61'
+         );
+         CREATE TABLE embeddings (segment_id INTEGER PRIMARY KEY, vector BLOB NOT NULL);",
+    )?;
+    {
+        let mut statement = migration.prepare(
+            "SELECT id, channel_id, transcript_path FROM videos WHERE transcript_path IS NOT NULL",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let (id, channel, path): (String, Option<String>, String) =
+                (row.get(0)?, row.get(1)?, row.get(2)?);
+            if let Ok(bytes) = fs::read(&path)
+                && let Ok(record) = serde_json::from_slice::<Transcript>(&bytes)
+                && record.video_id == id
+            {
+                index_transcript(&migration, &record, channel.as_deref())?;
+            }
+        }
+    }
+    migration.pragma_update(None, "user_version", 3)?;
+    migration
+        .commit()
+        .context("migrating transcript search index")
+}
+
+pub(crate) fn save_metadata(connection: &Connection, id: &str, metadata: &Metadata) -> Result<()> {
+    let mut value = serde_json::to_value(metadata)?;
+    if let Some(object) = value.as_object_mut() {
+        object.retain(|_, value| !value.is_null());
+    }
+    connection.execute(
+        "INSERT INTO video_details (video_id, url, metadata) VALUES (?1, ?2, ?3)
+         ON CONFLICT(video_id) DO UPDATE SET url = COALESCE(excluded.url, video_details.url),
+         metadata = json_patch(video_details.metadata, excluded.metadata)",
+        params![id, metadata.webpage_url, value.to_string()],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn record_file(connection: &Connection, id: &str, path: &Path) -> Result<()> {
+    let path = std::path::absolute(path)?;
+    connection.execute(
+        "INSERT OR IGNORE INTO archive_files (video_id, path) VALUES (?1, ?2)",
+        params![id, path_as_text(&path)?],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn index_transcript(
+    connection: &Connection,
+    transcript: &Transcript,
+    channel: Option<&str>,
+) -> Result<()> {
+    let serialized = serde_json::to_string(transcript)?;
+    let mutated = connection.execute(
+        "INSERT INTO documents (video_id, transcript) VALUES (?1, ?2)
+         ON CONFLICT(video_id) DO UPDATE SET transcript = excluded.transcript
+         WHERE documents.transcript <> excluded.transcript",
+        params![transcript.video_id, serialized],
+    )?;
+    if mutated == 0 {
+        connection.execute(
+            "UPDATE transcripts_fts SET channel_id = COALESCE(?1, channel_id)
+             WHERE rowid IN (SELECT id FROM segment_keys WHERE video_id = ?2)
+             AND ?1 IS NOT NULL AND channel_id IS NOT ?1",
+            params![channel, transcript.video_id],
+        )?;
+        return Ok(());
+    }
+    connection.execute(
+        "DELETE FROM embeddings WHERE segment_id IN (SELECT id FROM segment_keys WHERE video_id = ?1)",
+        [&transcript.video_id],
+    )?;
+    connection.execute(
+        "DELETE FROM transcripts_fts WHERE rowid IN (SELECT id FROM segment_keys WHERE video_id = ?1)",
+        [&transcript.video_id],
+    )?;
+    connection.execute(
+        "DELETE FROM segment_keys WHERE video_id = ?1",
+        [&transcript.video_id],
+    )?;
+    let mut key = connection.prepare("INSERT INTO segment_keys (video_id) VALUES (?1)")?;
+    let mut insert = connection.prepare(
+        "INSERT INTO transcripts_fts (rowid, video_id, channel_id, title, chapter_title, start_sec, end_sec, text)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?;
+    for segment in &transcript.segments {
+        key.execute([&transcript.video_id])?;
+        insert.execute(params![
+            connection.last_insert_rowid(),
+            transcript.video_id,
+            channel,
+            transcript.title,
+            segment.chapter_title,
+            segment.start,
+            segment.end,
+            segment.text,
+        ])?;
+    }
+    Ok(())
+}
+
 fn path_as_text(path: &Path) -> Result<&str> {
     path.to_str().context("transcript path is not UTF-8")
 }
@@ -320,7 +486,7 @@ mod tests {
                 .collect()
         };
         let mut archive = Archive::open(&path)?;
-        let pending = archive.stage(catalog(), None)?;
+        let pending = archive.stage(catalog(), None, None)?;
         assert_eq!(
             pending
                 .iter()
@@ -333,7 +499,7 @@ mod tests {
         drop(archive);
 
         let mut archive = Archive::open(&path)?;
-        let pending = archive.stage(catalog(), None)?;
+        let pending = archive.stage(catalog(), None, None)?;
         assert_eq!(
             pending
                 .iter()
@@ -342,7 +508,7 @@ mod tests {
             ["failed", "interrupted"]
         );
         archive.complete(&pending[0], Some(Path::new("new.jsonl")))?;
-        assert_eq!(archive.stage(catalog(), None)?.len(), 1);
+        assert_eq!(archive.stage(catalog(), None, None)?.len(), 1);
         let preserved: (String, String, String) = archive.connection.query_row(
             "SELECT title, transcript_path, created_at FROM videos WHERE id = 'done'",
             [],

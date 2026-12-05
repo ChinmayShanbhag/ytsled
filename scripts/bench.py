@@ -146,7 +146,7 @@ def clean_vtt(path):
             segments[-1]["end"] = max(segments[-1]["end"], stop)
             previous_end = max(previous_end, stop)
         else:
-            segments.append({"start": start, "end": stop, "text": " ".join(words[repeated:])})
+            segments.append({"start": start, "end": stop, "text": " ".join(words[repeated:]), "chapter_title": None})
             previous = normalized
             previous_start, previous_end = start, stop
     return {
@@ -244,7 +244,8 @@ def run_trial(binary, root, fixtures, index):
 
     rust_output = root / "rust"
     python_output = root / "python.jsonl"
-    rust_command = [binary, "clean-subs", captions, "--output", rust_output, "--format", "jsonl"]
+    rust_command = [binary, "--database", root / "subtitles.db", "clean-subs", captions,
+                    "--output", rust_output, "--format", "jsonl"]
     python_command = [*python, "clean", captions, python_output]
     # Alternate the order so neither cleaner always reads the input second.
     if index % 2 == 0:

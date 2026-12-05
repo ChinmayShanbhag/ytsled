@@ -43,15 +43,31 @@ fn main() -> io::Result<ExitCode> {
         );
     } else if has("--skip-download") {
         let directory = std::path::Path::new(output("--paths")?);
-        fs::write(
-            directory.join("caption.en-US.srt"),
-            "1\n00:00:00,000 --> 00:00:01,000\nFallback captions\n",
-        )?;
+        if output("--")?.ends_with("/direct") {
+            if output("--retries")? != "3" {
+                return Err(io::Error::other("expected yt-dlp retry options"));
+            }
+            fs::write(
+                directory.join("caption.en.vtt"),
+                include_str!("rolling.vtt"),
+            )?;
+        } else {
+            fs::write(
+                directory.join("caption.en-US.srt"),
+                "1\n00:00:00,000 --> 00:00:01,000\nFallback captions\n",
+            )?;
+        }
     } else if has("--no-overwrites") {
         let directory = std::path::Path::new(output("--paths")?);
         let name = output("-o")?.replace("%(ext)s", "mp4");
         fs::create_dir_all(directory)?;
-        fs::write(directory.join(name), b"test media")?;
+        let media = directory.join(name);
+        fs::write(&media, b"test media")?;
+        let escaped = media
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        println!("\"{escaped}\"");
     } else {
         let url = output("--")?;
         match url.rsplit(['/', '=']).next() {
@@ -60,12 +76,11 @@ fn main() -> io::Result<ExitCode> {
                 r#"{"title":"Demo playlist","subtitles":{"en":[{"ext":"vtt","data":"WEBVTT\n\n00:00.000 --> 00:02.000\nStart with the project settings\n\n00:02.000 --> 00:04.000\nStart with the project settings.\n<00:02.500><c>Open the audio panel.</c>\n"}]}}"#
             ),
             Some("direct") => {
-                let caption = env::var("YTSLED_SMOKE_CAPTION").map_err(io::Error::other)?;
                 println!(
-                    r#"{{"title":"Detailed title", "upload_date":"20220102", "duration":42.5,
-                       "http_headers":{{"X-Caption":"root"}},
-                       "subtitles":{{"en":[{{"ext":"vtt","url":"{caption}",
-                                                "http_headers":{{"x-caption":"track"}}}}]}}}}"#
+                    "{}",
+                    r#"{"title":"Detailed title", "upload_date":"20220102", "duration":42.5,
+                       "description":"00:00 Intro\n00:02 Caption examples",
+                       "subtitles":{"en":[{"ext":"vtt","url":"https://example.test/captions"}]}}"#
                 );
             }
             Some("fallback") => println!(

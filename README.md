@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 <!-- badges:end -->
 
-`ytsled` is a Rust command-line companion to `yt-dlp` for archiving channels and building transcript datasets. It uses `yt-dlp`'s extractors for playlist and caption discovery, then speeds up local processing with SQLite archive lookups, concurrent caption downloads, and parallel subtitle cleanup.
+`ytsled` is a Rust command-line companion to `yt-dlp` for archiving channels and building searchable transcript datasets. yt-dlp extracts and downloads media and subtitles. ytsled cleans captions, aligns chapters, indexes transcripts in SQLite, and exposes the local archive through search, MCP, and a terminal interface.
 
 ## Installation
 
@@ -58,7 +58,7 @@ The default archive is `ytsled.db` in the working directory. Use `--database PAT
 ytsled sync "https://www.youtube.com/@RustVideos/videos" --concurrency 8
 ```
 
-`sync` writes one JSONL file per captioned video to `transcripts/` by default. Use `--output DIR` to change the destination and `--language CODE` to change the preferred caption language from English. It prefers manual subtitles and checks regional variants. Direct caption requests retry transient errors with exponential backoff. If needed, `yt-dlp` downloads the selected track and may use FFmpeg to convert it to SRT.
+`sync` writes one JSONL file per captioned video to `transcripts/` by default. Use `--output DIR` to change the destination and `--language CODE` to change the preferred caption language from English. It prefers manual subtitles and checks regional variants. yt-dlp handles subtitle downloads and retries, and may use FFmpeg to convert a track to SRT.
 
 For scheduled runs, cap the playlist scan and restrict the upload dates.
 
@@ -72,6 +72,8 @@ Private or unavailable entries and videos without a matching caption track are r
 
 Add `--media` on the initial sync to also download video or audio to the output directory's `media/` folder. Some formats require FFmpeg.
 
+Add `--nfo` to write media-server metadata during sync. When media is requested, the NFO sits beside the downloaded file.
+
 ### Import a yt-dlp archive
 
 ```sh
@@ -84,7 +86,7 @@ Import a file created by `yt-dlp --download-archive` to mark its video IDs as co
 
 ```sh
 yt-dlp --write-subs --write-info-json --exec "ytsled ingest {}" "VIDEO_URL"
-ytsled ingest "./Example video [dQw4w9WgXcQ].mp4"
+ytsled ingest "./Example video [dQw4w9WgXcQ].mp4" --nfo
 ```
 
 The hook reads the video ID from the matching `.info.json` or yt-dlp's default `Title [ID]` filename. It cleans matching adjacent VTT and SRT files in place, writes a `.jsonl` transcript next to each, and records the downloaded ID in SQLite. Use `--write-info-json` with custom filenames.
@@ -109,7 +111,82 @@ ytsled clean-subs ./captions --output ./text --format txt
 ytsled clean-subs ./captions --output ./chunks --format jsonl --chunk-words 250 --chunk-overlap 30
 ```
 
-Chunk mode writes one JSONL record per overlapping window with `video_id`, `title`, a zero-based `chunk_index`, `start` and `end` in seconds, and `text`. Word counts use whitespace boundaries. The overlap defaults to 30 words and must be smaller than the chunk size. Timing uses inline WebVTT timestamps where available and estimates word boundaries within untimed cues.
+Chunk mode writes one JSONL record per overlapping window with `video_id`, `title`, a zero-based `chunk_index`, `start` and `end` in seconds, `text`, and `chapter_title`. Word counts use whitespace boundaries. The overlap defaults to 30 words and must be smaller than the chunk size. Timing uses inline WebVTT timestamps where available and estimates word boundaries within untimed cues. Native chapters take precedence over timestamp lines in the video description. Local cleanup reads chapters from an adjacent `.info.json` file when present.
+
+### Search the archive
+
+```sh
+ytsled search "async rust" --channel "Rust" --limit 10
+ytsled search "memory safety" --json
+```
+
+SQLite FTS5 ranks transcript matches and returns snippets, chapter titles, and timestamped video links. `sync`, `clean-subs`, and `ingest` maintain the search index. The index keeps a canonical transcript for each video ID. Opening an older archive indexes its available transcript files during migration.
+
+#### Optional semantic search
+
+```sh
+cargo install ytsled --locked --features semantic
+ytsled search "how tasks run concurrently" --semantic
+```
+
+Semantic builds use FastEmbed with the AllMiniLM-L6-v2 model and fuse cosine similarity with FTS5 rankings. Install a compatible ONNX Runtime 1.24 or newer and point `ORT_DYLIB_PATH` to its shared library. FastEmbed retrieves the model on first use and can use the cached model offline afterward. Set `FASTEMBED_CACHE_DIR` to select the model cache directory. The default build uses FTS5 without model or ONNX dependencies.
+
+### Connect an MCP client
+
+`ytsled mcp` serves the archive over local stdio. Paste this `mcpServers` configuration into Claude Code, Cursor, or Windsurf. Replace the database path with your absolute path and place `ytsled` on the client's `PATH`.
+
+```json
+{
+  "mcpServers": {
+    "ytsled": {
+      "command": "ytsled",
+      "args": ["--database", "/absolute/path/to/ytsled.db", "mcp"]
+    }
+  }
+}
+```
+
+The server exposes `search_archive`, `get_transcript`, `list_channels`, and `archive_stats`.
+
+### Run a watchlist
+
+```sh
+ytsled watch --init
+ytsled watch --config ytsled.toml
+```
+
+Add one `[[channels]]` block per source. Paths are relative to the configuration file. The watchlist syncs each source in order and can export `jsonl`, `md`, `nfo`, and `obsidian`.
+
+```toml
+[[channels]]
+url = "https://www.youtube.com/@RustVideos/videos"
+since = 7
+max_videos = 20
+output = "transcripts/rust"
+formats = ["jsonl", "md", "nfo", "obsidian"]
+chunk_words = 250
+chunk_overlap = 30
+```
+
+### Export metadata and a wiki
+
+```sh
+ytsled export-nfo ./downloads
+ytsled export-wiki --output ./vault --format obsidian
+ytsled export-wiki --output ./wiki --format html
+```
+
+NFO export writes XML sidecars beside existing `.info.json` files for media-library readers that support local NFO metadata. The Obsidian export creates video and channel notes with frontmatter, backlinks, chapters, and timestamp links. The HTML export creates a single searchable `index.html` that opens offline.
+
+### Inspect the archive
+
+```sh
+ytsled stats
+ytsled dedupe --dry-run --input ./downloads
+ytsled tui
+```
+
+`stats` reports archive duration, storage, transcript coverage, and top channels. `dedupe` reports repeated IDs across sources, title-and-duration matches, and orphaned sidecars. It leaves source files intact. In the TUI, use `Tab` to switch views, `j`/`k` or arrows to navigate, `/` to search, `r` to retry the selected failed item, and `q` to quit.
 
 ## Terminal demo
 
@@ -117,7 +194,7 @@ Run `vhs assets/demo.tape` from the repository root to record a local playlist s
 
 ## Architecture
 
-- `sync` reads the flat playlist from `yt-dlp` and stages unprocessed IDs in a single SQLite transaction. It resolves and fetches subtitles with bounded concurrency, then records each result.
+- `sync` reads the flat playlist from `yt-dlp` and stages unprocessed IDs in a single SQLite transaction. It runs bounded yt-dlp download jobs, then records each result and indexes its captions.
 - `import-archive` imports the IDs in a `yt-dlp` download archive in a single transaction. Imported entries count as completed.
 - `clean-subs` reads VTT and SRT files recursively with Rayon and writes JSONL, plain text, or Markdown.
 

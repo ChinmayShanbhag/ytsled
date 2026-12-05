@@ -1,14 +1,10 @@
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
-    net::TcpListener,
     path::Path,
     process::{Command, Output},
-    thread,
-    time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use rusqlite::Connection;
 use ytsled::transcripts::{Chunk, Transcript};
 
@@ -88,7 +84,7 @@ fn imports_an_archive_and_exports_each_caption_format() -> Result<()> {
 }
 
 #[test]
-fn sync_retries_transient_errors_and_resumes_failed_videos() -> Result<()> {
+fn sync_downloads_with_ytdlp_and_resumes_failed_videos() -> Result<()> {
     let sandbox = tempfile::tempdir()?;
     let directory = sandbox.path();
     let fixture = compile_ytdlp_fixture(directory)?;
@@ -100,9 +96,6 @@ fn sync_retries_transient_errors_and_resumes_failed_videos() -> Result<()> {
             .output()?,
     )?;
 
-    let server = TcpListener::bind(("127.0.0.1", 0))?;
-    let caption_url = format!("http://{}/captions", server.local_addr()?);
-    let server = thread::spawn(move || serve_captions(server));
     let sync = |fail| {
         cli(directory)
             .args([
@@ -114,16 +107,12 @@ fn sync_retries_transient_errors_and_resumes_failed_videos() -> Result<()> {
                 "--yt-dlp",
             ])
             .arg(&fixture)
-            .env("YTSLED_SMOKE_CAPTION", &caption_url)
             .env("YTSLED_SMOKE_FAIL", fail)
             .output()
     };
     let first = sync("yes")?;
     assert!(!first.status.success());
     assert!(String::from_utf8_lossy(&first.stderr).contains("simulated extractor failure"));
-    server
-        .join()
-        .map_err(|_| anyhow::anyhow!("caption fixture panicked"))??;
 
     let archive = Connection::open(directory.join("ytsled.db"))?;
     let get_status = |id: &str| {
@@ -186,6 +175,45 @@ fn compile_ytdlp_fixture(directory: &Path) -> Result<std::path::PathBuf> {
             .output()?,
     )?;
     Ok(fixture)
+}
+
+#[test]
+fn runs_watchlist_exports_and_tracks_videos_shared_by_sources() -> Result<()> {
+    let sandbox = tempfile::tempdir()?;
+    let directory = sandbox.path();
+    let fixture = compile_ytdlp_fixture(directory)?;
+    check_success(&cli(directory).args(["watch", "--init"]).output()?)?;
+    assert!(!cli(directory).args(["watch", "--init"]).status()?.success());
+    let executable = serde_json::to_string(&fixture.to_string_lossy())?;
+    fs::write(
+        directory.join("ytsled.toml"),
+        format!(
+            "[[channels]]\nurl='https://example.test/one/demo'\noutput='one'\nformats=['jsonl','md','nfo','obsidian']\nchunk_words=5\nchunk_overlap=1\nyt_dlp={executable}\n\
+         [[channels]]\nurl='https://example.test/two/demo'\noutput='two'\nformats=['jsonl']\nyt_dlp={executable}\n"
+        ),
+    )?;
+    check_success(&cli(directory).arg("watch").output()?)?;
+    let chunks = fs::read_to_string(directory.join("one/transcripts.jsonl"))?;
+    let chunks = chunks
+        .lines()
+        .map(serde_json::from_str::<Chunk>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(chunks.len() >= 2);
+    for path in [
+        "one/video-demo.md",
+        "one/video-demo.nfo",
+        "one/obsidian/video-demo.md",
+        "two/transcripts.jsonl",
+    ] {
+        assert!(directory.join(path).is_file(), "missing {path}");
+    }
+    let output = cli(directory)
+        .args(["dedupe", "--dry-run", "--json"])
+        .output()?;
+    check_success(&output)?;
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["repeated_ids"], serde_json::json!([["demo", 2]]));
+    Ok(())
 }
 
 #[test]
@@ -358,48 +386,5 @@ fn ingest_normalizes_adjacent_subtitles_and_records_media_idempotently() -> Resu
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     assert_eq!(record, ("Metadata title".into(), "20260101".into(), None));
-    Ok(())
-}
-
-fn serve_captions(listener: TcpListener) -> Result<()> {
-    listener.set_nonblocking(true)?;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let captions = include_str!("fixtures/rolling.vtt");
-    for (status, body) in [("503 Service Unavailable", ""), ("200 OK", captions)] {
-        let mut connection = loop {
-            match listener.accept() {
-                Ok((connection, _)) => break connection,
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        && Instant::now() < deadline =>
-                {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => return Err(error).context("waiting for a caption request"),
-            }
-        };
-        connection.set_nonblocking(false)?;
-        connection.set_read_timeout(Some(Duration::from_secs(3)))?;
-        let mut reader = BufReader::new(&connection);
-        let mut headers = String::new();
-        loop {
-            let length = headers.len();
-            let read = reader.read_line(&mut headers)?;
-            if read == 0 || &headers[length..] == "\r\n" {
-                break;
-            }
-        }
-        assert!(headers.starts_with("GET /captions "));
-        assert!(
-            headers
-                .to_ascii_lowercase()
-                .contains("\r\nx-caption: track\r\n")
-        );
-        write!(
-            connection,
-            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )?;
-    }
     Ok(())
 }

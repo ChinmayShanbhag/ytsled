@@ -3,6 +3,16 @@ mod db;
 mod downloader;
 mod exporter;
 mod ingest;
+mod library;
+mod mcp;
+mod metadata;
+mod nfo;
+mod search;
+#[cfg(feature = "semantic")]
+mod semantic;
+mod tui;
+mod watch;
+mod wiki;
 mod ytdlp;
 
 use std::process::ExitCode;
@@ -61,8 +71,8 @@ async fn run(cli: Cli, shutdown: CancellationToken) -> Result<()> {
             .context("joining the archive import")??;
             tracing::info!(count, "imported archive IDs");
         }
-        Command::Ingest { file_path } => {
-            tokio::task::spawn_blocking(move || ingest::ingest(&cli.database, &file_path))
+        Command::Ingest { file_path, nfo } => {
+            tokio::task::spawn_blocking(move || ingest::ingest(&cli.database, &file_path, nfo))
                 .await
                 .context("joining the ingest hook")??;
         }
@@ -85,13 +95,138 @@ async fn run(cli: Cli, shutdown: CancellationToken) -> Result<()> {
                 })
                 .transpose()?;
             let count = tokio::task::spawn_blocking(move || {
-                exporter::clean_directory(&input, &output, format, timestamps, chunking, &shutdown)
+                exporter::clean_directory(
+                    &cli.database,
+                    &input,
+                    &output,
+                    exporter::CleanOptions {
+                        format,
+                        timestamps,
+                        chunking,
+                    },
+                    &shutdown,
+                )
             })
             .await
             .context("joining subtitle cleanup")??;
             tracing::info!(count, "exported transcripts");
         }
         Command::Sync(args) => downloader::sync(cli.database, args, shutdown).await?,
+        Command::Search {
+            query,
+            channel,
+            limit,
+            json,
+            semantic,
+        } => {
+            let results = tokio::task::spawn_blocking(move || {
+                search::find(&cli.database, &query, channel.as_deref(), limit, semantic)
+            })
+            .await??;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+            } else if results.is_empty() {
+                println!("No matches.");
+            } else {
+                for hit in results {
+                    let chapter = hit
+                        .chapter_title
+                        .as_deref()
+                        .map_or_else(String::new, |chapter| format!(" · {chapter}"));
+                    println!(
+                        "{}  {}{chapter}\n  {}\n  {}\n",
+                        hit.timestamp, hit.title, hit.snippet, hit.url
+                    );
+                }
+            }
+        }
+        Command::Mcp => mcp::serve(&cli.database).await?,
+        Command::Watch { config, init } => watch::run(cli.database, config, init, shutdown).await?,
+        Command::ExportNfo { input } => {
+            let count =
+                tokio::task::spawn_blocking(move || nfo::export_directory(&input)).await??;
+            tracing::info!(count, "exported NFO files");
+        }
+        Command::ExportWiki { output, format } => {
+            tokio::task::spawn_blocking(move || {
+                let db = db::Archive::read(&cli.database)?;
+                wiki::export(&library::entries(&db, None, true)?, &output, format)
+            })
+            .await??;
+        }
+        Command::Stats { json } => {
+            let stats = tokio::task::spawn_blocking(move || {
+                library::stats(&db::Archive::read(&cli.database)?, &cli.database)
+            })
+            .await??;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&stats)?);
+            } else {
+                let percent = if stats.videos == 0 {
+                    0.0
+                } else {
+                    100.0 * stats.transcripts as f64 / stats.videos as f64
+                };
+                println!(
+                    "Videos: {}\nArchived duration: {:.2} hours\nStorage: {} bytes\nTranscript coverage: {}/{} ({percent:.1}%)",
+                    stats.videos,
+                    stats.archived_hours,
+                    stats.storage_bytes,
+                    stats.transcripts,
+                    stats.videos
+                );
+                for channel in stats.top_channels {
+                    println!("  {}: {}", channel.name, channel.videos);
+                }
+            }
+        }
+        Command::Dedupe {
+            dry_run,
+            input,
+            json,
+        } => {
+            let report = tokio::task::spawn_blocking(move || {
+                library::dedupe(&db::Archive::read(&cli.database)?, &input)
+            })
+            .await??;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "{}",
+                    if dry_run {
+                        "Deduplication dry run"
+                    } else {
+                        "Duplicate and orphan report"
+                    }
+                );
+                for (id, sources) in report.repeated_ids {
+                    println!("Repeated ID: {id} ({sources} sources)");
+                }
+                for group in report.matching_titles_and_durations {
+                    println!("Matching title and duration: {}", group.join(", "));
+                }
+                for path in report.orphaned_files {
+                    println!("Orphaned sidecar: {}", path.display());
+                }
+            }
+        }
+        Command::Tui { yt_dlp, output } => loop {
+            let database = cli.database.clone();
+            let token = shutdown.clone();
+            let Some(url) =
+                tokio::task::spawn_blocking(move || tui::run(&database, &token)).await??
+            else {
+                break;
+            };
+            let mut args = cli::SyncArgs::for_url(url);
+            args.yt_dlp.clone_from(&yt_dlp);
+            args.output.clone_from(&output);
+            if let Err(error) = downloader::sync(cli.database.clone(), args, shutdown.clone()).await
+            {
+                tracing::warn!("{error:#}");
+            }
+        },
     }
     Ok(())
 }

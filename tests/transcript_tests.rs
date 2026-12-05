@@ -3,6 +3,33 @@ use std::num::NonZeroUsize;
 use ytsled::transcripts::{Chunking, Segment, Transcript, parse};
 
 #[test]
+fn parses_description_timestamps_and_aligns_segments_to_chapters() {
+    use ytsled::chapters::{parse_description, title_at};
+
+    let chapters = parse_description(
+        "A description\n00:00 Intro\n[0:02] - Examples\ninvalid timestamp\n1:04:22 Benchmarks\n1:70:00 Invalid",
+    );
+    assert_eq!(chapters.len(), 3);
+    assert_eq!(chapters[0].end_time, Some(2.0));
+    assert_eq!(chapters[2].start_time, 3862.0);
+    assert_eq!(title_at(&chapters, 2.0), Some("Examples"));
+    let mut transcript = Transcript::from_captions(
+        "video".into(),
+        "Title".into(),
+        include_str!("fixtures/rolling.vtt"),
+    );
+    transcript.align_chapters(&chapters);
+    assert_eq!(
+        transcript.segments[0].chapter_title.as_deref(),
+        Some("Intro")
+    );
+    assert_eq!(
+        transcript.segments[1].chapter_title.as_deref(),
+        Some("Examples")
+    );
+}
+
+#[test]
 fn strips_vtt_tags_and_entities_and_merges_rolling_cues() {
     let transcript = Transcript::from_captions(
         "demo".to_owned(),
@@ -20,17 +47,20 @@ fn strips_vtt_tags_and_entities_and_merges_rolling_cues() {
             Segment {
                 start: 0.0,
                 end: 2.0,
-                text: "Hello world.".to_owned()
+                text: "Hello world.".to_owned(),
+                chapter_title: None,
             },
             Segment {
                 start: 2.0,
                 end: 5.0,
-                text: "Fish & chips <3".to_owned()
+                text: "Fish & chips <3".to_owned(),
+                chapter_title: None,
             },
             Segment {
                 start: 7.0,
                 end: 9.0,
-                text: "Fish & chips <3".to_owned()
+                text: "Fish & chips <3".to_owned(),
+                chapter_title: None,
             },
         ]
     );

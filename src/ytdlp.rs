@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     io::BufReader,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
@@ -14,7 +14,7 @@ use tokio::{
 };
 use tokio_util::io::SyncIoBridge;
 
-use crate::db::Video;
+use crate::{db::Video, metadata::Metadata};
 
 pub(crate) struct YtDlp {
     executable: PathBuf,
@@ -82,15 +82,18 @@ struct VideoDetails {
     duration: Option<f64>,
     subtitles: Option<BTreeMap<String, Vec<Track>>>,
     automatic_captions: Option<BTreeMap<String, Vec<Track>>>,
-    http_headers: Option<HashMap<String, String>>,
+    channel: Option<String>,
+    uploader: Option<String>,
+    description: Option<String>,
+    tags: Option<Vec<String>>,
+    chapters: Option<Vec<ytsled::chapters::Chapter>>,
+    webpage_url: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Track {
     ext: Option<String>,
-    url: Option<String>,
     data: Option<String>,
-    http_headers: Option<HashMap<String, String>>,
 }
 
 impl Track {
@@ -103,9 +106,7 @@ pub(crate) struct Caption {
     language: String,
     automatic: bool,
     native: bool,
-    pub url: Option<String>,
     pub data: Option<String>,
-    pub headers: HashMap<String, String>,
 }
 
 impl YtDlp {
@@ -131,7 +132,11 @@ impl YtDlp {
         Ok(videos)
     }
 
-    pub async fn resolve(&self, video: &mut Video, language: &str) -> Result<Option<Caption>> {
+    pub async fn resolve(
+        &self,
+        video: &mut Video,
+        language: &str,
+    ) -> Result<(Metadata, Option<Caption>)> {
         ensure!(!video.url.is_empty(), "playlist entry has no video URL");
         let details: VideoDetails = timeout(
             Duration::from_secs(90),
@@ -158,6 +163,19 @@ impl YtDlp {
             .duration
             .map(|seconds| seconds.round() as i64)
             .or(video.duration);
+        let metadata = Metadata {
+            id: Some(video.id.clone()),
+            title: video.title.clone(),
+            channel_id: video.channel_id.clone(),
+            channel: details.channel,
+            uploader: details.uploader,
+            upload_date: video.upload_date.clone(),
+            duration: video.duration.map(|duration| duration as f64),
+            description: details.description,
+            tags: details.tags,
+            chapters: details.chapters,
+            webpage_url: details.webpage_url,
+        };
 
         for (automatic, tracks) in [
             (false, details.subtitles),
@@ -189,22 +207,18 @@ impl YtDlp {
                     .unwrap_or(tracks.len() - 1);
                 let track = tracks.swap_remove(index);
                 let native = track.native();
-                let mut headers = details.http_headers.unwrap_or_default();
-                for (name, value) in track.http_headers.into_iter().flatten() {
-                    headers.retain(|key, _| !key.eq_ignore_ascii_case(&name));
-                    headers.insert(name, value);
-                }
-                return Ok(Some(Caption {
-                    language,
-                    automatic,
-                    native,
-                    url: track.url.filter(|_| native),
-                    data: track.data.filter(|_| native),
-                    headers,
-                }));
+                return Ok((
+                    metadata,
+                    Some(Caption {
+                        language,
+                        automatic,
+                        native,
+                        data: track.data.filter(|_| native),
+                    }),
+                ));
             }
         }
-        Ok(None)
+        Ok((metadata, None))
     }
 
     pub async fn download_caption(&self, url: &str, caption: &Caption) -> Result<String> {
@@ -221,6 +235,10 @@ impl YtDlp {
             "--no-playlist",
             "--skip-download",
             "--ignore-no-formats-error",
+            "--retries",
+            "3",
+            "--retry-sleep",
+            "http:exp=0.25:1",
         ]);
         command.arg(if caption.automatic {
             "--write-auto-subs"
@@ -257,16 +275,33 @@ impl YtDlp {
         );
     }
 
-    pub async fn download_media(&self, url: &str, output: &Path, stem: &str) -> Result<()> {
+    pub async fn download_media(&self, url: &str, output: &Path, stem: &str) -> Result<PathBuf> {
         let mut command = self.command();
-        command
-            .args(["--no-playlist", "--no-overwrites", "--paths"])
+        let result = command
+            .args([
+                "--no-playlist",
+                "--no-overwrites",
+                "--no-simulate",
+                "--print",
+                "after_move:%(filepath)j",
+                "--paths",
+            ])
             .arg(output)
             .arg("-o")
-            .arg(format!("{stem}.%(ext)s"));
-        self.download(command, url)
+            .arg(format!("{stem}.%(ext)s"))
+            .args(["--", url])
+            .output()
             .await
-            .context("downloading media")
+            .context("downloading media")?;
+        check_exit(result.status, &result.stderr)?;
+        let path: PathBuf =
+            serde_json::from_slice(&result.stdout).context("reading the media path from yt-dlp")?;
+        ensure!(
+            path.is_file(),
+            "downloaded media is missing at {}",
+            path.display()
+        );
+        Ok(path)
     }
 
     fn command(&self) -> Command {

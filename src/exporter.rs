@@ -12,14 +12,24 @@ use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 use ytsled::transcripts::{Chunk, Chunking, Transcript};
 
-use crate::cli::Format;
+use crate::{
+    cli::Format,
+    db::{self, Archive, Video},
+    metadata::{Metadata, subtitle_sidecar},
+    ytdlp::valid_upload_date,
+};
+
+pub(crate) struct CleanOptions {
+    pub format: Format,
+    pub timestamps: bool,
+    pub chunking: Option<Chunking>,
+}
 
 pub(crate) fn clean_directory(
+    database: &Path,
     input: &Path,
     output: &Path,
-    format: Format,
-    timestamps: bool,
-    chunking: Option<Chunking>,
+    options: CleanOptions,
     shutdown: &CancellationToken,
 ) -> Result<usize> {
     ensure!(input.is_dir(), "{} is not a directory", input.display());
@@ -34,52 +44,101 @@ pub(crate) fn clean_directory(
         }
     }
     subtitles.sort_unstable();
-
-    match format {
-        Format::Jsonl => write_dataset(
-            &subtitles,
-            &output.join("transcripts.jsonl"),
-            chunking,
-            shutdown,
-        ),
-        Format::Txt | Format::Md => {
-            let extension = if matches!(format, Format::Txt) {
-                "txt"
-            } else {
-                "md"
-            };
-            subtitles
+    let archive = Archive::open(database)?;
+    let transaction = archive.connection.unchecked_transaction()?;
+    let mut count = 0;
+    let mut process = |mut dataset: Option<&mut dyn Write>| -> Result<bool> {
+        for batch in subtitles.chunks(128) {
+            if shutdown.is_cancelled() {
+                return Ok(false);
+            }
+            let documents: Vec<_> = batch
                 .par_iter()
-                .map(|source| {
-                    if shutdown.is_cancelled() {
-                        return Ok(0);
+                .map(|path| read_document(path, options.chunking))
+                .collect::<Result<_>>()?;
+            if dataset.is_none() {
+                let extension = if matches!(options.format, Format::Txt) {
+                    "txt"
+                } else {
+                    "md"
+                };
+                batch.par_iter().zip(&documents).try_for_each(
+                    |(source, document)| -> Result<()> {
+                        let relative = source
+                            .strip_prefix(input)
+                            .context("finding relative subtitle path")?;
+                        let mut name = OsString::from(relative.as_os_str());
+                        name.push(".");
+                        name.push(extension);
+                        write_atomic(&output.join(name), |writer| {
+                            write_readable(
+                                writer,
+                                &document.transcript,
+                                options.format,
+                                options.timestamps,
+                            )
+                        })
+                    },
+                )?;
+            }
+            for (source, document) in batch.iter().zip(documents) {
+                if let Some(writer) = dataset.as_deref_mut() {
+                    if let Some(chunks) = &document.chunks {
+                        for chunk in chunks {
+                            write_record(writer, chunk)?;
+                        }
+                    } else {
+                        write_record(writer, &document.transcript)?;
                     }
-                    let transcript = read_transcript(source)?;
-                    let relative = source
-                        .strip_prefix(input)
-                        .context("finding relative subtitle path")?;
-                    let mut name = OsString::from(relative.as_os_str());
-                    name.push(".");
-                    name.push(extension);
-                    write_atomic(&output.join(name), |writer| {
-                        write_readable(writer, &transcript, format, timestamps)
-                    })?;
-                    Ok(1)
-                })
-                .try_reduce(|| 0, |left, right| Ok(left + right))
+                }
+                let video = Video {
+                    id: document.transcript.video_id.clone(),
+                    title: Some(document.transcript.title.clone()),
+                    channel_id: document.metadata.channel_id.clone(),
+                    upload_date: document
+                        .metadata
+                        .upload_date
+                        .clone()
+                        .filter(|date| valid_upload_date(date)),
+                    duration: document
+                        .metadata
+                        .duration
+                        .map(|seconds| seconds.round() as i64),
+                    url: String::new(),
+                    unavailable: false,
+                };
+                archive.record_download(&video, None)?;
+                db::save_metadata(&transaction, &video.id, &document.metadata)?;
+                db::index_transcript(
+                    &transaction,
+                    &document.transcript,
+                    video.channel_id.as_deref(),
+                )?;
+                for path in [Some(source), document.sidecar.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    db::record_file(&transaction, &video.id, path)?;
+                }
+                count += 1;
+            }
         }
-    }
-}
+        Ok(!shutdown.is_cancelled())
+    };
 
-fn read_transcript(path: &Path) -> Result<Transcript> {
-    let (id, title, captions) = read_source(path)?;
-    let transcript = Transcript::from_captions(id, title, &captions);
-    ensure!(
-        !transcript.segments.is_empty(),
-        "no caption cues in {}",
-        path.display()
-    );
-    Ok(transcript)
+    let mut produced = false;
+    if matches!(options.format, Format::Jsonl) {
+        write_atomic_if(&output.join("transcripts.jsonl"), |writer| {
+            produced = process(Some(writer))?;
+            Ok(produced)
+        })?;
+    } else {
+        produced = process(None)?;
+    }
+    if produced {
+        transaction.commit()?;
+    }
+    Ok(count)
 }
 
 pub(crate) fn is_subtitle(path: &Path) -> bool {
@@ -94,7 +153,14 @@ pub(crate) fn filename_metadata(stem: &str) -> Option<(&str, &str)> {
     (!id.is_empty() && (suffix.is_empty() || suffix.starts_with('.'))).then_some((id, title))
 }
 
-fn read_source(path: &Path) -> Result<(String, String, String)> {
+struct Document {
+    transcript: Transcript,
+    chunks: Option<Vec<Chunk>>,
+    metadata: Metadata,
+    sidecar: Option<PathBuf>,
+}
+
+fn read_document(path: &Path, chunking: Option<Chunking>) -> Result<Document> {
     let name = path
         .file_stem()
         .context("subtitle file has no name")?
@@ -102,56 +168,38 @@ fn read_source(path: &Path) -> Result<(String, String, String)> {
     let (id, title) = filename_metadata(&name).unwrap_or((&name, &name));
     let captions =
         fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    Ok((id.to_owned(), title.to_owned(), captions))
-}
-
-enum Records {
-    Transcript(Transcript),
-    Chunks(Vec<Chunk>),
-}
-
-fn read_records(path: &Path, chunking: Option<Chunking>) -> Result<Records> {
-    let Some(chunking) = chunking else {
-        return read_transcript(path).map(Records::Transcript);
-    };
-    let (id, title, captions) = read_source(path)?;
-    let chunks = chunking.split(&id, &title, &captions);
-    ensure!(!chunks.is_empty(), "no caption cues in {}", path.display());
-    Ok(Records::Chunks(chunks))
-}
-
-fn write_dataset(
-    subtitles: &[PathBuf],
-    output: &Path,
-    chunking: Option<Chunking>,
-    shutdown: &CancellationToken,
-) -> Result<usize> {
-    let mut count = 0;
-    write_atomic_if(output, |writer| {
-        // Keep only a batch of transcripts in memory while preserving source order.
-        for batch in subtitles.chunks(128) {
-            if shutdown.is_cancelled() {
-                return Ok(false);
-            }
-            let transcripts: Vec<_> = batch
-                .par_iter()
-                .map(|source| read_records(source, chunking))
-                .collect::<Result<_>>()?;
-            count += transcripts.len();
-            for records in transcripts {
-                match records {
-                    Records::Transcript(transcript) => write_record(writer, &transcript)?,
-                    Records::Chunks(chunks) => {
-                        for chunk in chunks {
-                            write_record(writer, &chunk)?;
-                        }
-                    }
-                }
-            }
+    let (metadata, sidecar) = subtitle_sidecar(path)?;
+    let mut transcript = Transcript::from_captions(
+        metadata
+            .id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .unwrap_or(id)
+            .to_owned(),
+        metadata.title.as_deref().unwrap_or(title).to_owned(),
+        &captions,
+    );
+    ensure!(
+        !transcript.segments.is_empty(),
+        "no caption cues in {}",
+        path.display()
+    );
+    let chapters = metadata.chapters();
+    transcript.align_chapters(&chapters);
+    let chunks = chunking.map(|chunking| {
+        let mut chunks = chunking.split(&transcript.video_id, &transcript.title, &captions);
+        for chunk in &mut chunks {
+            chunk.chapter_title =
+                ytsled::chapters::title_at(&chapters, chunk.start).map(str::to_owned);
         }
-        Ok(!shutdown.is_cancelled())
-    })?;
-    Ok(count)
+        chunks
+    });
+    Ok(Document {
+        transcript,
+        chunks,
+        metadata,
+        sidecar,
+    })
 }
 
 pub(crate) fn write_video(output: &Path, transcript: &Transcript) -> Result<PathBuf> {

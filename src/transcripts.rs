@@ -7,6 +7,8 @@ pub struct Segment {
     pub start: f64,
     pub end: f64,
     pub text: String,
+    #[serde(default)]
+    pub chapter_title: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -25,6 +27,8 @@ pub struct Chunk {
     pub start: f64,
     pub end: f64,
     pub text: String,
+    #[serde(default)]
+    pub chapter_title: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -50,6 +54,27 @@ impl Chunking {
     pub fn split(self, video_id: &str, title: &str, captions: &str) -> Vec<Chunk> {
         let mut words = Vec::new();
         parse_captions(captions, Some(&mut words));
+        self.windows(video_id, title, &words)
+    }
+
+    pub fn split_transcript(self, transcript: &Transcript) -> Vec<Chunk> {
+        let mut words = Vec::new();
+        for segment in &transcript.segments {
+            let cue_words = segment.text.split_whitespace().collect::<Vec<_>>();
+            extend_timed_words(&mut words, segment, &cue_words, 0, &[]);
+        }
+        let mut chunks = self.windows(&transcript.video_id, &transcript.title, &words);
+        for chunk in &mut chunks {
+            chunk.chapter_title = transcript
+                .segments
+                .iter()
+                .rfind(|segment| segment.start <= chunk.start && segment.end >= chunk.start)
+                .and_then(|segment| segment.chapter_title.clone());
+        }
+        chunks
+    }
+
+    fn windows(self, video_id: &str, title: &str, words: &[TimedWord]) -> Vec<Chunk> {
         let mut chunks = Vec::new();
         let mut offset = 0;
         let stride = self.words - self.overlap;
@@ -70,6 +95,7 @@ impl Chunking {
                     .map(|word| word.text.as_str())
                     .collect::<Vec<_>>()
                     .join(" "),
+                chapter_title: None,
             });
             if stop == words.len() {
                 break;
@@ -81,6 +107,12 @@ impl Chunking {
 }
 
 impl Transcript {
+    pub fn align_chapters(&mut self, chapters: &[crate::chapters::Chapter]) {
+        for segment in &mut self.segments {
+            segment.chapter_title =
+                crate::chapters::title_at(chapters, segment.start).map(str::to_owned);
+        }
+    }
     pub fn from_captions(video_id: String, title: String, captions: &str) -> Self {
         let segments = parse(captions);
         let text = segments
@@ -141,7 +173,12 @@ fn parse_block(block: &[&str], anchors: Option<&mut Vec<(usize, f64)>>) -> Optio
     };
     let text = strip_markup(&payload.join(" "), anchors);
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!text.is_empty()).then_some(Segment { start, end, text })
+    (!text.is_empty()).then_some(Segment {
+        start,
+        end,
+        text,
+        chapter_title: None,
+    })
 }
 
 fn parse_timing(line: &str) -> Option<(f64, f64)> {
@@ -252,6 +289,7 @@ fn merge_cue(
             start: cue.start,
             end: cue.end,
             text: words[overlap..].join(" "),
+            chapter_title: None,
         });
         *previous = Some(cue);
     }

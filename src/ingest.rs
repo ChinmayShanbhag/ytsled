@@ -6,25 +6,17 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
 use ytsled::transcripts::Transcript;
 
 use crate::{
-    db::{Archive, Video},
+    db::{self, Archive, Video},
     exporter::{filename_metadata, is_subtitle, write_atomic, write_record},
+    metadata::Metadata,
+    nfo,
     ytdlp::valid_upload_date,
 };
 
-#[derive(Default, Deserialize)]
-struct Info {
-    id: Option<String>,
-    title: Option<String>,
-    channel_id: Option<String>,
-    upload_date: Option<String>,
-    duration: Option<f64>,
-}
-
-pub(crate) fn ingest(database: &Path, media: &Path) -> Result<()> {
+pub(crate) fn ingest(database: &Path, media: &Path, emit_nfo: bool) -> Result<()> {
     let media = std::path::absolute(media).context("resolving the downloaded media path")?;
     ensure!(
         media
@@ -46,7 +38,8 @@ pub(crate) fn ingest(database: &Path, media: &Path) -> Result<()> {
         .and_then(|stem| stem.to_str())
         .context("media filename must be UTF-8")?;
     let archive = Archive::open(database)?;
-    let video = video_info(&media, stem)?;
+    let (video, metadata, info_path) = video_info(&media, stem)?;
+    let chapters = metadata.chapters();
 
     let mut captions = Vec::new();
     for entry in fs::read_dir(parent).with_context(|| format!("listing {}", parent.display()))? {
@@ -71,29 +64,54 @@ pub(crate) fn ingest(database: &Path, media: &Path) -> Result<()> {
     captions.sort_unstable();
 
     let mut first_transcript = None;
-    let mut exported = 0;
+    let mut files = vec![media.clone()];
+    files.extend(info_path);
+    let mut exported = 0usize;
     for path in captions {
-        if let Some(transcript) = clean_caption(&path, &video)? {
-            first_transcript.get_or_insert(transcript);
+        if let Some((output, transcript)) = clean_caption(&path, &video, &chapters)? {
+            files.push(path);
+            files.push(output.clone());
+            first_transcript.get_or_insert((output, transcript));
             exported += 1;
         }
     }
-    archive.record_download(&video, first_transcript.as_deref())?;
+    if emit_nfo {
+        let path = media.with_extension("nfo");
+        nfo::write(
+            &path,
+            &metadata,
+            video.title.as_deref().unwrap_or(&video.id),
+        )?;
+        files.push(path);
+    }
+    let transaction = archive.connection.unchecked_transaction()?;
+    archive.record_download(
+        &video,
+        first_transcript.as_ref().map(|(path, _)| path.as_path()),
+    )?;
+    db::save_metadata(&transaction, &video.id, &metadata)?;
+    if let Some((_, transcript)) = &first_transcript {
+        db::index_transcript(&transaction, transcript, video.channel_id.as_deref())?;
+    }
+    for file in files {
+        db::record_file(&transaction, &video.id, &file)?;
+    }
+    transaction.commit()?;
     tracing::info!(video_id = %video.id, exported, "ingested downloaded media");
     Ok(())
 }
 
-fn video_info(media: &Path, stem: &str) -> Result<Video> {
+fn video_info(media: &Path, stem: &str) -> Result<(Video, Metadata, Option<PathBuf>)> {
     let sidecar = media.with_extension("info.json");
-    let info = match fs::read(&sidecar) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .with_context(|| format!("parsing {}", sidecar.display()))?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Info::default(),
+    let (mut info, path) = match fs::metadata(&sidecar) {
+        Ok(_) => (Metadata::read(&sidecar)?, Some(sidecar)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (Metadata::default(), None),
         Err(error) => return Err(error).with_context(|| format!("reading {}", sidecar.display())),
     };
     let filename = filename_metadata(stem);
     let id = info
         .id
+        .clone()
         .filter(|id| !id.trim().is_empty())
         .or_else(|| filename.map(|(id, _)| id.to_owned()))
         .or_else(|| {
@@ -107,20 +125,32 @@ fn video_info(media: &Path, stem: &str) -> Result<Video> {
             "could not identify the video; use yt-dlp's default filename or --write-info-json",
         )?;
 
-    Ok(Video {
+    let title = info
+        .title
+        .clone()
+        .or_else(|| filename.map(|(_, title)| title.to_owned()));
+    info.id = Some(id.clone());
+    info.title.clone_from(&title);
+    let video = Video {
         id,
-        title: info
-            .title
-            .or_else(|| filename.map(|(_, title)| title.to_owned())),
-        channel_id: info.channel_id,
-        upload_date: info.upload_date.filter(|date| valid_upload_date(date)),
+        title,
+        channel_id: info.channel_id.clone(),
+        upload_date: info
+            .upload_date
+            .clone()
+            .filter(|date| valid_upload_date(date)),
         duration: info.duration.map(|seconds| seconds.round() as i64),
         url: String::new(),
         unavailable: false,
-    })
+    };
+    Ok((video, info, path))
 }
 
-fn clean_caption(path: &Path, video: &Video) -> Result<Option<PathBuf>> {
+fn clean_caption(
+    path: &Path,
+    video: &Video,
+    chapters: &[ytsled::chapters::Chapter],
+) -> Result<Option<(PathBuf, Transcript)>> {
     let source = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut name = OsString::from(path.as_os_str());
     name.push(".jsonl");
@@ -133,25 +163,32 @@ fn clean_caption(path: &Path, video: &Video) -> Result<Option<PathBuf>> {
     // Reuse an existing record if its rendered captions match the current file exactly.
     // This preserves deliberate repetitions when a hook is rerun on already-clean captions.
     if let Ok(bytes) = fs::read(&output)
-        && let Ok(record) = serde_json::from_slice::<Transcript>(&bytes)
+        && let Ok(mut record) = serde_json::from_slice::<Transcript>(&bytes)
         && record.video_id == video.id
-        && record.title == title
     {
         let mut rendered = Vec::new();
         write_captions(&mut rendered, &record, vtt)?;
         if rendered == source.as_bytes() {
-            return Ok(Some(output));
+            record.title = title.to_owned();
+            record.align_chapters(chapters);
+            let mut updated = Vec::new();
+            write_record(&mut updated, &record)?;
+            if updated != bytes {
+                write_atomic(&output, |writer| write_record(writer, &record))?;
+            }
+            return Ok(Some((output, record)));
         }
     }
 
-    let record = Transcript::from_captions(video.id.clone(), title.to_owned(), &source);
+    let mut record = Transcript::from_captions(video.id.clone(), title.to_owned(), &source);
     if record.segments.is_empty() {
         tracing::warn!(subtitle = %path.display(), "no valid caption cues");
         return Ok(None);
     }
+    record.align_chapters(chapters);
     write_atomic(&output, |writer| write_record(writer, &record))?;
     write_atomic(path, |writer| write_captions(writer, &record, vtt))?;
-    Ok(Some(output))
+    Ok(Some((output, record)))
 }
 
 fn write_captions(writer: &mut dyn Write, record: &Transcript, vtt: bool) -> Result<()> {

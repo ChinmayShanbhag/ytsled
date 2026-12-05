@@ -1,6 +1,6 @@
 [package]
 name = "ytsled"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 authors = ["ChinmayShanbhag"]
 license = "Apache-2.0"
@@ -19,19 +19,27 @@ bin-dir = "{ bin }{ binary-ext }"
 [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
 pkg-fmt = "zip"
 
+[features]
+semantic = ["dep:fastembed"]
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.29"
+fastembed = { version = "7.8", optional = true, default-features = false, features = ["fancy-regex", "hf-hub-rustls-tls", "ort-load-dynamic"] }
 html-escape = "0.2"
 indicatif = "0.18"
+quick-xml = "0.40"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 rayon = "1.11"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+regex = "1"
 rusqlite = { version = "0.38", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io-util"] }
+toml = "1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 walkdir = "2"
