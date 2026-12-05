@@ -18,6 +18,8 @@ pub(crate) enum Command {
     Sync(SyncArgs),
     /// Mark the IDs in a yt-dlp download archive as completed.
     ImportArchive { archive: PathBuf },
+    /// Archive a downloaded media file and clean its adjacent subtitles.
+    Ingest { file_path: PathBuf },
     /// Clean local VTT and SRT files into transcripts.
     CleanSubs {
         input: PathBuf,
@@ -31,6 +33,14 @@ pub(crate) enum Command {
         /// Include segment start times in text and Markdown.
         #[arg(long)]
         timestamps: bool,
+
+        /// Maximum words per JSONL chunk.
+        #[arg(long)]
+        chunk_words: Option<NonZeroUsize>,
+
+        /// Words shared by consecutive chunks.
+        #[arg(long, default_value_t = 30, requires = "chunk_words")]
+        chunk_overlap: usize,
     },
 }
 
@@ -51,6 +61,14 @@ pub(crate) struct SyncArgs {
     /// Also download the source media through yt-dlp.
     #[arg(long)]
     pub media: bool,
+
+    /// Include uploads on or after this many UTC calendar days ago.
+    #[arg(long)]
+    pub since: Option<u32>,
+
+    /// Inspect at most this many entries from the start of the playlist.
+    #[arg(long)]
+    pub max_videos: Option<NonZeroUsize>,
 
     /// Path to the yt-dlp executable.
     #[arg(long, default_value = "yt-dlp")]

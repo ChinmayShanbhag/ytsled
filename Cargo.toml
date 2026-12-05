@@ -1,6 +1,6 @@
 [package]
 name = "ytsled"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 authors = ["ChinmayShanbhag"]
 license = "Apache-2.0"
@@ -9,7 +9,15 @@ repository = "https://github.com/ChinmayShanbhag/ytsled"
 readme = "README.md"
 keywords = ["yt-dlp", "youtube", "subtitles", "archive", "cli"]
 categories = ["command-line-utilities", "multimedia"]
-include = ["/README.md", "/LICENSE", "/src/**/*.rs", "/tests/**/*.rs", "/tests/fixtures/rolling.vtt", "/scripts/bench.py"]
+include = ["/README.md", "/LICENSE", "/src/**/*.rs", "/tests/**/*.rs", "/tests/fixtures/*.vtt", "/tests/fixtures/*.json", "/scripts/bench.py", "/scripts/update_badges.py", "/assets/demo.tape"]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-suffix }"
+pkg-fmt = "tgz"
+bin-dir = "{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
 
 [dependencies]
 anyhow = "1"

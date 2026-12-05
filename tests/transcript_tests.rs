@@ -1,4 +1,6 @@
-use ytsled::transcripts::{Segment, Transcript, parse};
+use std::num::NonZeroUsize;
+
+use ytsled::transcripts::{Chunking, Segment, Transcript, parse};
 
 #[test]
 fn strips_vtt_tags_and_entities_and_merges_rolling_cues() {
@@ -59,4 +61,58 @@ fn parses_srt_indexes_comma_timestamps_bom_and_crlf() {
     assert_eq!(segments[0].end, 3724.5);
     assert_eq!(segments[0].text, "One two 👋");
     assert_eq!(segments[1].text, "One two");
+}
+
+#[test]
+fn chunks_use_inline_word_times_and_keep_the_exact_overlap() {
+    let captions = concat!(
+        "WEBVTT\n\n00:00.000 --> 00:02.000\n<00:00.000><c>alpha</c><00:01.000><c> beta</c>\n\n",
+        "00:02.000 --> 00:04.000\nalpha beta\n<00:02.500><c>gamma</c><00:03.000><c> delta</c>\n\n",
+        "00:04.000 --> 00:05.000\ngamma delta\n\n",
+        "00:06.000 --> 00:08.000\nepsilon zeta\n",
+    );
+    let chunking = Chunking::new(NonZeroUsize::new(3).unwrap(), 1).unwrap();
+    let chunks = chunking.split("video", "Title", captions);
+    let actual: Vec<_> = chunks
+        .iter()
+        .map(|chunk| {
+            assert_eq!(chunk.video_id, "video");
+            assert_eq!(chunk.title, "Title");
+            (
+                chunk.chunk_index,
+                chunk.start,
+                chunk.end,
+                chunk.text.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            (0, 0.0, 3.0, "alpha beta gamma"),
+            (1, 2.5, 7.0, "gamma delta epsilon"),
+            (2, 6.0, 8.0, "epsilon zeta")
+        ]
+    );
+}
+
+#[test]
+fn chunks_interpolate_manual_srt_and_drop_empty_or_malformed_cues() {
+    let captions = concat!(
+        "1\n00:00:02,000 --> 00:00:06,000\none two three four\n\n",
+        "2\n00:00:06,000 --> 00:00:07,000\n<i></i>\n\n",
+        "3\ninvalid --> 00:00:08,000\nignored\n",
+    );
+    let chunking = Chunking::new(NonZeroUsize::new(2).unwrap(), 0).unwrap();
+    let chunks = chunking.split("manual", "Manual", captions);
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(
+        (chunks[0].start, chunks[0].end, chunks[0].text.as_str()),
+        (2.0, 4.0, "one two")
+    );
+    assert_eq!(
+        (chunks[1].start, chunks[1].end, chunks[1].text.as_str()),
+        (4.0, 6.0, "three four")
+    );
+    assert!(chunking.split("empty", "Empty", "WEBVTT\n").is_empty());
 }

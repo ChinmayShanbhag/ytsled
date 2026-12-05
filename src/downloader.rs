@@ -13,7 +13,7 @@ use ytsled::transcripts::Transcript;
 
 use crate::{
     cli::SyncArgs,
-    db::{Archive, Video},
+    db::{Archive, SkipReason, Video},
     exporter,
     ytdlp::{Caption, YtDlp},
 };
@@ -24,6 +24,12 @@ struct Downloader {
     output: PathBuf,
     language: String,
     media: bool,
+    cutoff: Option<String>,
+}
+
+enum Outcome<T> {
+    Completed(T),
+    Skipped(SkipReason),
 }
 
 pub(crate) async fn sync(
@@ -43,35 +49,39 @@ pub(crate) async fn sync(
         output.to_str().is_some(),
         "output path must be UTF-8 for the SQLite archive"
     );
-    let downloader = Arc::new(Downloader {
-        client: Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(45))
-            .build()
-            .context("building the subtitle HTTP client")?,
-        yt_dlp: YtDlp::new(args.yt_dlp),
-        output,
-        language: language.to_owned(),
-        media: args.media,
-    });
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(45))
+        .build()
+        .context("building the subtitle HTTP client")?;
+    let yt_dlp = YtDlp::new(args.yt_dlp);
 
     let catalog = tokio::select! {
         biased;
         _ = shutdown.cancelled() => return Ok(()),
-        catalog = downloader.yt_dlp.catalog(&args.url) => catalog?,
+        catalog = yt_dlp.catalog(&args.url, args.max_videos.map(std::num::NonZeroUsize::get)) => catalog?,
     };
     let total = catalog.len();
-    let (archive, pending) = spawn_blocking(move || {
+    let (archive, pending, cutoff) = spawn_blocking(move || {
         let mut archive = Archive::open(&database)?;
-        let pending = archive.stage(catalog)?;
-        Ok::<_, anyhow::Error>((archive, pending))
+        let cutoff = args.since.map(|days| archive.cutoff(days)).transpose()?;
+        let pending = archive.stage(catalog, cutoff.as_deref())?;
+        Ok::<_, anyhow::Error>((archive, pending, cutoff))
     })
     .await
     .context("joining the catalog transaction")??;
+    let downloader = Arc::new(Downloader {
+        client,
+        yt_dlp,
+        output,
+        language: language.to_owned(),
+        media: args.media,
+        cutoff,
+    });
     tracing::info!(
         total,
         pending = pending.len(),
-        skipped = total - pending.len(),
+        excluded = total - pending.len(),
         "indexed catalog"
     );
 
@@ -84,7 +94,7 @@ pub(crate) async fn sync(
     let mut pending = pending.into_iter();
     let mut completed = 0;
     let mut failed = 0;
-    let mut without_captions = 0;
+    let mut skipped = 0;
 
     loop {
         while !shutdown.is_cancelled()
@@ -100,15 +110,15 @@ pub(crate) async fn sync(
                     result = downloader.fetch(&mut video) => result,
                 };
                 let result = match result {
-                    Ok(Some(transcript)) => {
+                    Ok(Outcome::Completed(transcript)) => {
                         let output = downloader.output.clone();
                         spawn_blocking(move || exporter::write_video(&output, &transcript))
                             .await
                             .context("joining the transcript writer")
                             .flatten()
-                            .map(Some)
+                            .map(Outcome::Completed)
                     }
-                    Ok(None) => Ok(None),
+                    Ok(Outcome::Skipped(reason)) => Ok(Outcome::Skipped(reason)),
                     Err(error) => Err(error),
                 };
                 // Hold the permit until the outcome has been received by the archive writer.
@@ -121,10 +131,13 @@ pub(crate) async fn sync(
         };
         let (_permit, video, result) = outcome.context("joining a download worker")?;
         match result {
-            Some(Ok(path)) => {
-                archive.complete(&video, path.as_deref())?;
+            Some(Ok(Outcome::Completed(path))) => {
+                archive.complete(&video, Some(&path))?;
                 completed += 1;
-                without_captions += usize::from(path.is_none());
+            }
+            Some(Ok(Outcome::Skipped(reason))) => {
+                archive.skip(&video, reason)?;
+                skipped += 1;
             }
             Some(Err(error)) => {
                 archive.fail(&video)?;
@@ -137,7 +150,7 @@ pub(crate) async fn sync(
     }
 
     progress.finish_and_clear();
-    tracing::info!(completed, without_captions, failed, "finished sync");
+    tracing::info!(completed, skipped, failed, "finished sync");
     if failed > 0 {
         bail!("{failed} video(s) failed; rerun sync to retry");
     }
@@ -145,10 +158,25 @@ pub(crate) async fn sync(
 }
 
 impl Downloader {
-    async fn fetch(&self, video: &mut Video) -> Result<Option<Transcript>> {
-        let transcript = match self.yt_dlp.resolve(video, &self.language).await? {
-            Some(caption) => Some(self.fetch_caption(video, caption).await?),
-            None => None,
+    async fn fetch(&self, video: &mut Video) -> Result<Outcome<Transcript>> {
+        if video.unavailable {
+            return Ok(Outcome::Skipped(SkipReason::Unavailable));
+        }
+        let caption = self.yt_dlp.resolve(video, &self.language).await?;
+        if video.unavailable {
+            return Ok(Outcome::Skipped(SkipReason::Unavailable));
+        }
+        if let Some(cutoff) = self.cutoff.as_deref()
+            && video
+                .upload_date
+                .as_deref()
+                .is_none_or(|date| date < cutoff)
+        {
+            return Ok(Outcome::Skipped(SkipReason::Date));
+        }
+        let transcript = match caption {
+            Some(caption) => Outcome::Completed(self.fetch_caption(video, caption).await?),
+            None => Outcome::Skipped(SkipReason::NoCaptions),
         };
         if self.media {
             self.yt_dlp

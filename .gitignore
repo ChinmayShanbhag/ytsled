@@ -1,6 +1,11 @@
 /target/
-/ytsled.db
-/ytsled.db-*
-/ytsled.db.lock
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.db.lock
 /transcripts/
+/ytsled_stress_test*/
+/assets/demo.gif
+*.part
 __pycache__/

@@ -28,6 +28,7 @@ struct Catalog {
     channel_id: Option<String>,
     title: Option<String>,
     upload_date: Option<String>,
+    availability: Option<String>,
     duration: Option<f64>,
     entries: Option<Vec<Option<Catalog>>>,
 }
@@ -55,6 +56,8 @@ impl Catalog {
                 .or(self.url)
                 .or_else(|| input_url.map(str::to_owned))
                 .unwrap_or_default();
+            let unavailable =
+                url.is_empty() || unavailable(self.availability.as_deref(), self.title.as_deref());
             videos.push(Video {
                 id,
                 url,
@@ -62,8 +65,9 @@ impl Catalog {
                     .channel_id
                     .or_else(|| inherited_channel.map(str::to_owned)),
                 title: self.title,
-                upload_date: self.upload_date,
+                upload_date: self.upload_date.filter(|date| valid_upload_date(date)),
                 duration: self.duration.map(|seconds| seconds.round() as i64),
+                unavailable,
             });
         }
     }
@@ -74,6 +78,7 @@ struct VideoDetails {
     channel_id: Option<String>,
     title: Option<String>,
     upload_date: Option<String>,
+    availability: Option<String>,
     duration: Option<f64>,
     subtitles: Option<BTreeMap<String, Vec<Track>>>,
     automatic_captions: Option<BTreeMap<String, Vec<Track>>>,
@@ -108,13 +113,21 @@ impl YtDlp {
         Self { executable }
     }
 
-    pub async fn catalog(&self, url: &str) -> Result<Vec<Video>> {
+    pub async fn catalog(&self, url: &str, max: Option<usize>) -> Result<Vec<Video>> {
+        let range = max.map(|max| format!(":{max}"));
+        let mut arguments = vec!["--flat-playlist", "--ignore-errors", "--dump-single-json"];
+        if let Some(range) = range.as_deref() {
+            arguments.extend(["--playlist-items", range]);
+        }
         let catalog: Catalog = self
-            .read_json(&["--flat-playlist", "--dump-single-json"], url)
+            .read_json(&arguments, url)
             .await
             .context("extracting the flat playlist")?;
         let mut videos = Vec::new();
         catalog.collect(None, Some(url), &mut HashSet::new(), &mut videos);
+        if let Some(max) = max {
+            videos.truncate(max);
+        }
         Ok(videos)
     }
 
@@ -135,8 +148,12 @@ impl YtDlp {
         .context("timed out resolving video details")?
         .context("resolving video details")?;
         video.channel_id = details.channel_id.or(video.channel_id.take());
+        video.unavailable = unavailable(details.availability.as_deref(), details.title.as_deref());
         video.title = details.title.or(video.title.take());
-        video.upload_date = details.upload_date.or(video.upload_date.take());
+        video.upload_date = details
+            .upload_date
+            .filter(|date| valid_upload_date(date))
+            .or(video.upload_date.take());
         video.duration = details
             .duration
             .map(|seconds| seconds.round() as i64)
@@ -312,4 +329,18 @@ fn check_exit(status: ExitStatus, diagnostics: &[u8]) -> Result<()> {
         String::from_utf8_lossy(diagnostics).trim()
     );
     Ok(())
+}
+
+pub(crate) fn valid_upload_date(date: &str) -> bool {
+    date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn unavailable(availability: Option<&str>, title: Option<&str>) -> bool {
+    matches!(
+        availability,
+        Some("private" | "unavailable" | "needs_auth" | "subscriber_only" | "premium_only")
+    ) || matches!(
+        title,
+        Some("[Private video]" | "[Deleted video]" | "[Unavailable video]")
+    )
 }

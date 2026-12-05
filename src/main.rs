@@ -2,15 +2,17 @@ mod cli;
 mod db;
 mod downloader;
 mod exporter;
+mod ingest;
 mod ytdlp;
 
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use tokio_util::sync::CancellationToken;
 
 use cli::{Cli, Command};
+use ytsled::transcripts::Chunking;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -59,14 +61,31 @@ async fn run(cli: Cli, shutdown: CancellationToken) -> Result<()> {
             .context("joining the archive import")??;
             tracing::info!(count, "imported archive IDs");
         }
+        Command::Ingest { file_path } => {
+            tokio::task::spawn_blocking(move || ingest::ingest(&cli.database, &file_path))
+                .await
+                .context("joining the ingest hook")??;
+        }
         Command::CleanSubs {
             input,
             output,
             format,
             timestamps,
+            chunk_words,
+            chunk_overlap,
         } => {
+            let chunking = chunk_words
+                .map(|words| {
+                    ensure!(
+                        matches!(format, cli::Format::Jsonl),
+                        "--chunk-words requires --format jsonl"
+                    );
+                    Chunking::new(words, chunk_overlap)
+                        .context("--chunk-overlap must be less than --chunk-words")
+                })
+                .transpose()?;
             let count = tokio::task::spawn_blocking(move || {
-                exporter::clean_directory(&input, &output, format, timestamps, &shutdown)
+                exporter::clean_directory(&input, &output, format, timestamps, chunking, &shutdown)
             })
             .await
             .context("joining subtitle cleanup")??;

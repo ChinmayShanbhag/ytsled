@@ -13,7 +13,23 @@ fn main() -> io::Result<ExitCode> {
             ))
     };
 
-    if has("--flat-playlist") {
+    if has("--flat-playlist") && output("--")?.ends_with("/demo") {
+        print!(
+            "{}",
+            r#"{"id":"demo-playlist","title":"Demo playlist","entries":[{"id":"demo","title":"Demo playlist","url":"https://example.test/demo-video"}]}"#
+        );
+    } else if has("--flat-playlist") && output("--")?.ends_with("/incremental") {
+        if let Ok(range) = env::var("YTSLED_SMOKE_RANGE")
+            && output("--playlist-items")? != &range
+        {
+            return Err(io::Error::other("expected a bounded yt-dlp playlist range"));
+        }
+        let today = env::var("YTSLED_SMOKE_TODAY").map_err(io::Error::other)?;
+        print!(
+            "{}",
+            include_str!("playlist.json").replace("FIXTURE_TODAY", &today)
+        );
+    } else if has("--flat-playlist") {
         print!(
             "{}",
             r#"{"channel_id":"demo", "entries":[
@@ -38,7 +54,11 @@ fn main() -> io::Result<ExitCode> {
         fs::write(directory.join(name), b"test media")?;
     } else {
         let url = output("--")?;
-        match url.rsplit('/').next() {
+        match url.rsplit(['/', '=']).next() {
+            Some("demo-video") => print!(
+                "{}",
+                r#"{"title":"Demo playlist","subtitles":{"en":[{"ext":"vtt","data":"WEBVTT\n\n00:00.000 --> 00:02.000\nStart with the project settings\n\n00:02.000 --> 00:04.000\nStart with the project settings.\n<00:02.500><c>Open the audio panel.</c>\n"}]}}"#
+            ),
             Some("direct") => {
                 let caption = env::var("YTSLED_SMOKE_CAPTION").map_err(io::Error::other)?;
                 println!(
@@ -52,6 +72,26 @@ fn main() -> io::Result<ExitCode> {
                 "{}",
                 r#"{"automatic_captions":{"en-US":[{"ext":"ttml","url":"https://example.test/track"}]}}"#
             ),
+            Some("recent00001" | "nocaption01") => {
+                let date = env::var("YTSLED_SMOKE_TODAY").map_err(io::Error::other)?;
+                let subtitles = if url.ends_with("recent00001") {
+                    r#"{"en":[{"ext":"vtt","data":"WEBVTT\n\n00:00.000 --> 00:01.000\nRecent captions\n"}]}"#
+                } else {
+                    "{}"
+                };
+                println!(r#"{{"upload_date":"{date}","subtitles":{subtitles}}}"#);
+            }
+            Some("oldflat0001" | "olddetail01" | "beyondlimit") => {
+                if env::var("YTSLED_SMOKE_DENY_OLD").as_deref() == Ok("yes") {
+                    return Err(io::Error::other(
+                        "unexpected extraction outside the date filter",
+                    ));
+                }
+                print!(
+                    "{}",
+                    r#"{"upload_date":"20000101","subtitles":{"en":[{"ext":"vtt","data":"WEBVTT\n\n00:00.000 --> 00:01.000\nOld captions\n"}]}}"#
+                );
+            }
             Some("recover") => {
                 if env::var("YTSLED_SMOKE_FAIL").as_deref() == Ok("yes") {
                     eprintln!("simulated extractor failure");

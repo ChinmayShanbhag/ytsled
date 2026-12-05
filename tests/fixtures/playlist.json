@@ -1,0 +1,18 @@
+{
+  "_type": "playlist",
+  "extractor": "youtube:tab",
+  "extractor_key": "YoutubeTab",
+  "id": "PLytsledFixture",
+  "title": "Incremental fixture",
+  "channel_id": "UCytsledFixture",
+  "entries": [
+    {"_type":"url","ie_key":"Youtube","id":"oldflat0001","title":"Old with a known date","url":"https://www.youtube.com/watch?v=oldflat0001","upload_date":"20000101"},
+    {"_type":"url","ie_key":"Youtube","id":"private0001","title":"[Private video]","url":"https://www.youtube.com/watch?v=private0001","availability":"private"},
+    {"_type":"url","ie_key":"Youtube","id":"deleted0001","title":"[Deleted video]","url":"https://www.youtube.com/watch?v=deleted0001","availability":null},
+    {"_type":"url","ie_key":"Youtube","id":"recent00001","title":"Recent with captions","url":"https://www.youtube.com/watch?v=recent00001","upload_date":null,"duration":42},
+    {"_type":"url","ie_key":"Youtube","id":"olddetail01","title":"Old with an unknown flat date","url":"https://www.youtube.com/watch?v=olddetail01"},
+    {"_type":"url","ie_key":"Youtube","id":"nocaption01","title":"Recent with no captions","url":"https://www.youtube.com/watch?v=nocaption01","upload_date":"FIXTURE_TODAY"},
+    {"_type":"url","ie_key":"Youtube","id":"beyondlimit","title":"Beyond the requested limit","url":"https://www.youtube.com/watch?v=beyondlimit","upload_date":"FIXTURE_TODAY"},
+    null
+  ]
+}

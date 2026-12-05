@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
-use ytsled::transcripts::Transcript;
+use ytsled::transcripts::{Chunk, Chunking, Transcript};
 
 use crate::cli::Format;
 
@@ -19,6 +19,7 @@ pub(crate) fn clean_directory(
     output: &Path,
     format: Format,
     timestamps: bool,
+    chunking: Option<Chunking>,
     shutdown: &CancellationToken,
 ) -> Result<usize> {
     ensure!(input.is_dir(), "{} is not a directory", input.display());
@@ -28,17 +29,19 @@ pub(crate) fn clean_directory(
             return Ok(0);
         }
         let entry = entry.with_context(|| format!("walking {}", input.display()))?;
-        if entry.file_type().is_file()
-            && let Some(extension) = entry.path().extension().and_then(|ext| ext.to_str())
-            && (extension.eq_ignore_ascii_case("vtt") || extension.eq_ignore_ascii_case("srt"))
-        {
+        if entry.file_type().is_file() && is_subtitle(entry.path()) {
             subtitles.push(entry.into_path());
         }
     }
     subtitles.sort_unstable();
 
     match format {
-        Format::Jsonl => write_dataset(&subtitles, &output.join("transcripts.jsonl"), shutdown),
+        Format::Jsonl => write_dataset(
+            &subtitles,
+            &output.join("transcripts.jsonl"),
+            chunking,
+            shutdown,
+        ),
         Format::Txt | Format::Md => {
             let extension = if matches!(format, Format::Txt) {
                 "txt"
@@ -69,21 +72,8 @@ pub(crate) fn clean_directory(
 }
 
 fn read_transcript(path: &Path) -> Result<Transcript> {
-    let name = path
-        .file_stem()
-        .context("subtitle file has no name")?
-        .to_string_lossy();
-    let (id, title) = name
-        .rsplit_once(" [")
-        .and_then(|(title, tail)| {
-            let (id, suffix) = tail.split_once(']')?;
-            (!id.is_empty() && (suffix.is_empty() || suffix.starts_with('.')))
-                .then_some((id, title))
-        })
-        .unwrap_or((&name, &name));
-    let captions =
-        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let transcript = Transcript::from_captions(id.to_owned(), title.to_owned(), &captions);
+    let (id, title, captions) = read_source(path)?;
+    let transcript = Transcript::from_captions(id, title, &captions);
     ensure!(
         !transcript.segments.is_empty(),
         "no caption cues in {}",
@@ -92,9 +82,48 @@ fn read_transcript(path: &Path) -> Result<Transcript> {
     Ok(transcript)
 }
 
+pub(crate) fn is_subtitle(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("vtt") || ext.eq_ignore_ascii_case("srt"))
+}
+
+pub(crate) fn filename_metadata(stem: &str) -> Option<(&str, &str)> {
+    let (title, tail) = stem.rsplit_once(" [")?;
+    let (id, suffix) = tail.split_once(']')?;
+    (!id.is_empty() && (suffix.is_empty() || suffix.starts_with('.'))).then_some((id, title))
+}
+
+fn read_source(path: &Path) -> Result<(String, String, String)> {
+    let name = path
+        .file_stem()
+        .context("subtitle file has no name")?
+        .to_string_lossy();
+    let (id, title) = filename_metadata(&name).unwrap_or((&name, &name));
+    let captions =
+        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    Ok((id.to_owned(), title.to_owned(), captions))
+}
+
+enum Records {
+    Transcript(Transcript),
+    Chunks(Vec<Chunk>),
+}
+
+fn read_records(path: &Path, chunking: Option<Chunking>) -> Result<Records> {
+    let Some(chunking) = chunking else {
+        return read_transcript(path).map(Records::Transcript);
+    };
+    let (id, title, captions) = read_source(path)?;
+    let chunks = chunking.split(&id, &title, &captions);
+    ensure!(!chunks.is_empty(), "no caption cues in {}", path.display());
+    Ok(Records::Chunks(chunks))
+}
+
 fn write_dataset(
     subtitles: &[PathBuf],
     output: &Path,
+    chunking: Option<Chunking>,
     shutdown: &CancellationToken,
 ) -> Result<usize> {
     let mut count = 0;
@@ -106,11 +135,18 @@ fn write_dataset(
             }
             let transcripts: Vec<_> = batch
                 .par_iter()
-                .map(|source| read_transcript(source))
+                .map(|source| read_records(source, chunking))
                 .collect::<Result<_>>()?;
             count += transcripts.len();
-            for transcript in transcripts {
-                write_record(writer, &transcript)?;
+            for records in transcripts {
+                match records {
+                    Records::Transcript(transcript) => write_record(writer, &transcript)?,
+                    Records::Chunks(chunks) => {
+                        for chunk in chunks {
+                            write_record(writer, &chunk)?;
+                        }
+                    }
+                }
             }
         }
         Ok(!shutdown.is_cancelled())
@@ -139,8 +175,8 @@ pub(crate) fn video_file_stem(id: &str) -> String {
     name
 }
 
-fn write_record(writer: &mut dyn Write, transcript: &Transcript) -> Result<()> {
-    serde_json::to_writer(&mut *writer, transcript)?;
+pub(crate) fn write_record(writer: &mut dyn Write, record: &impl serde::Serialize) -> Result<()> {
+    serde_json::to_writer(&mut *writer, record)?;
     writeln!(writer)?;
     Ok(())
 }
@@ -176,7 +212,10 @@ fn write_readable(
     Ok(())
 }
 
-fn write_atomic(path: &Path, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
+pub(crate) fn write_atomic(
+    path: &Path,
+    write: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
     write_atomic_if(path, |writer| {
         write(writer)?;
         Ok(true)

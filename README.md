@@ -1,15 +1,26 @@
 # ytsled
 
+<!-- badges:start -->
+[![Crates.io](https://img.shields.io/crates/v/ytsled)](https://crates.io/crates/ytsled)
+[![GitHub Release](https://img.shields.io/github/v/release/ChinmayShanbhag/ytsled)](https://github.com/ChinmayShanbhag/ytsled/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/ChinmayShanbhag/ytsled/ci.yml?branch=main)](https://github.com/ChinmayShanbhag/ytsled/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+<!-- badges:end -->
+
 `ytsled` is a Rust command-line companion to `yt-dlp` for archiving channels and building transcript datasets. It uses `yt-dlp`'s extractors for playlist and caption discovery, then speeds up local processing with SQLite archive lookups, concurrent caption downloads, and parallel subtitle cleanup.
 
 ## Installation
 
 ### From crates.io
 
-Once the crate is published on crates.io, install it with Cargo.
-
 ```sh
 cargo install ytsled --locked
+```
+
+### With cargo-binstall
+
+```sh
+cargo binstall ytsled
 ```
 
 ### Prebuilt binaries
@@ -18,12 +29,12 @@ Download the archive for your operating system and CPU from [GitHub Releases](ht
 
 | Platform | Archive | Executable |
 | --- | --- | --- |
-| Windows x86-64 | `ytsled-windows-x86_64.zip` | `ytsled-windows-x86_64.exe` |
-| Linux x86-64 | `ytsled-linux-x86_64.tar.gz` | `ytsled-linux-x86_64` |
-| macOS Apple silicon | `ytsled-macos-arm64.tar.gz` | `ytsled-macos-arm64` |
-| macOS Intel | `ytsled-macos-x86_64.tar.gz` | `ytsled-macos-x86_64` |
+| Windows x86-64 | `ytsled-x86_64-pc-windows-msvc.zip` | `ytsled.exe` |
+| Linux x86-64 | `ytsled-x86_64-unknown-linux-gnu.tar.gz` | `ytsled` |
+| macOS Apple silicon | `ytsled-aarch64-apple-darwin.tar.gz` | `ytsled` |
+| macOS Intel | `ytsled-x86_64-apple-darwin.tar.gz` | `ytsled` |
 
-Extract the archive, rename the executable to `ytsled` or `ytsled.exe`, and put it in a directory on your `PATH`.
+Extract the archive and put the executable in a directory on your `PATH`.
 
 ### Build from source
 
@@ -44,12 +55,20 @@ The default archive is `ytsled.db` in the working directory. Use `--database PAT
 ### Sync a channel or playlist
 
 ```sh
-ytsled sync "https://www.youtube.com/@rustlang/videos" --concurrency 8
+ytsled sync "https://www.youtube.com/@RustVideos/videos" --concurrency 8
 ```
 
 `sync` writes one JSONL file per captioned video to `transcripts/` by default. Use `--output DIR` to change the destination and `--language CODE` to change the preferred caption language from English. It prefers manual subtitles and checks regional variants. Direct caption requests retry transient errors with exponential backoff. If needed, `yt-dlp` downloads the selected track and may use FFmpeg to convert it to SRT.
 
-Videos that resolve successfully without a matching caption track are recorded as completed with an empty transcript path. Failed and interrupted videos are retried on the next sync. Use a separate archive if you want to process the same IDs with different output settings.
+For scheduled runs, cap the playlist scan and restrict the upload dates.
+
+```sh
+ytsled sync "https://www.youtube.com/@RustVideos/videos" --since 7 --max-videos 50
+```
+
+`--max-videos` limits the first playlist entries inspected by yt-dlp, including IDs already archived. `--since` uses an inclusive UTC date cutoff. ytsled resolves missing dates and caches those it finds. Videos with unknown dates are filtered when `--since` is set.
+
+Private or unavailable entries and videos without a matching caption track are recorded as `skipped`. Extraction or download errors become `failed`, and the batch continues. Failed and interrupted videos are retried on the next sync. Date-filtered entries can be picked up by a wider or unfiltered sync. Use a separate archive for different caption output settings.
 
 Add `--media` on the initial sync to also download video or audio to the output directory's `media/` folder. Some formats require FFmpeg.
 
@@ -60,6 +79,15 @@ ytsled import-archive ./archive.txt
 ```
 
 Import a file created by `yt-dlp --download-archive` to mark its video IDs as completed before running `sync`.
+
+### Ingest a yt-dlp download
+
+```sh
+yt-dlp --write-subs --write-info-json --exec "ytsled ingest {}" "VIDEO_URL"
+ytsled ingest "./Example video [dQw4w9WgXcQ].mp4"
+```
+
+The hook reads the video ID from the matching `.info.json` or yt-dlp's default `Title [ID]` filename. It cleans matching adjacent VTT and SRT files in place, writes a `.jsonl` transcript next to each, and records the downloaded ID in SQLite. Use `--write-info-json` with custom filenames.
 
 ### Clean existing subtitles
 
@@ -75,6 +103,18 @@ ytsled clean-subs ./captions --output ./text --format txt
 
 `--format txt` and `--format md` mirror the source directory structure and append the output extension to each filename, so `clip.srt` and `clip.vtt` produce distinct files. Add `--timestamps` to include segment start times.
 
+### Export chunks for retrieval
+
+```sh
+ytsled clean-subs ./captions --output ./chunks --format jsonl --chunk-words 250 --chunk-overlap 30
+```
+
+Chunk mode writes one JSONL record per overlapping window with `video_id`, `title`, a zero-based `chunk_index`, `start` and `end` in seconds, and `text`. Word counts use whitespace boundaries. The overlap defaults to 30 words and must be smaller than the chunk size. Timing uses inline WebVTT timestamps where available and estimates word boundaries within untimed cues.
+
+## Terminal demo
+
+Run `vhs assets/demo.tape` from the repository root to record a local playlist sync and chunked JSONL export. The demo uses a fixture and works without network access once the Rust dependencies are cached.
+
 ## Architecture
 
 - `sync` reads the flat playlist from `yt-dlp` and stages unprocessed IDs in a single SQLite transaction. It resolves and fetches subtitles with bounded concurrency, then records each result.
@@ -83,7 +123,7 @@ ytsled clean-subs ./captions --output ./text --format txt
 
 ## Tests
 
-The v0.1.0 CI run passed formatting, Clippy with warnings denied, and all six Rust tests on Windows, Linux, and Apple silicon macOS. The suite covers transactional archive import, rolling-caption deduplication, subtitle export, download retries, and resumed syncs. [CI results](https://github.com/ChinmayShanbhag/ytsled/actions/runs/47569704086)
+CI runs formatting, Clippy with warnings denied, and the Rust tests on Windows, Linux, and Apple silicon macOS. The suite covers transactional archive import, rolling-caption deduplication, subtitle export, chunk timing, incremental sync, and the ingest hook. [CI results](https://github.com/ChinmayShanbhag/ytsled/actions/workflows/ci.yml)
 
 ## Benchmarks
 
