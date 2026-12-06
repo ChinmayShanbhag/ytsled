@@ -11,16 +11,22 @@
 
 ## Installation
 
-### From crates.io
+| Channel | Command |
+| --- | --- |
+| PyPI | `pip install ytsled` |
+| Run with uv | `uvx ytsled --help` |
+| Prebuilt with cargo-binstall | `cargo binstall ytsled` |
+| Build from crates.io | `cargo install ytsled --locked` |
+| Homebrew | `brew install ChinmayShanbhag/tap/ytsled` |
+| Scoop | `scoop install ytsled/ytsled` |
+| Docker | `docker run --rm ghcr.io/chinmayshanbhag/ytsled:latest --help` |
+
+Before the first Scoop install, run `scoop bucket add ytsled https://github.com/ChinmayShanbhag/scoop-bucket`.
+
+The Docker image includes yt-dlp and FFmpeg. Mount your archive directory at `/data` to keep the database and exports between runs. On Linux, use your user ID for write access to that directory.
 
 ```sh
-cargo install ytsled --locked
-```
-
-### With cargo-binstall
-
-```sh
-cargo binstall ytsled
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/chinmayshanbhag/ytsled:latest stats
 ```
 
 ### Prebuilt binaries
@@ -31,6 +37,7 @@ Download the archive for your operating system and CPU from [GitHub Releases](ht
 | --- | --- | --- |
 | Windows x86-64 | `ytsled-x86_64-pc-windows-msvc.zip` | `ytsled.exe` |
 | Linux x86-64 | `ytsled-x86_64-unknown-linux-gnu.tar.gz` | `ytsled` |
+| Linux ARM64 | `ytsled-aarch64-unknown-linux-gnu.tar.gz` | `ytsled` |
 | macOS Apple silicon | `ytsled-aarch64-apple-darwin.tar.gz` | `ytsled` |
 | macOS Intel | `ytsled-x86_64-apple-darwin.tar.gz` | `ytsled` |
 
@@ -173,6 +180,8 @@ Semantic builds use FastEmbed with the AllMiniLM-L6-v2 model and fuse cosine sim
 ```
 
 The server exposes `search_archive`, `get_transcript`, `list_channels`, and `archive_stats`. Pass `lang` to either transcript tool to select a language.
+
+MCP Registry ID `mcp-name: io.github.chinmayshanbhag/ytsled`.
 
 ### Run a watchlist
 

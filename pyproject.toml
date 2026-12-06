@@ -1,0 +1,21 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "ytsled"
+version = "0.4.1"
+description = "High-speed Rust sidecar and post-processor for yt-dlp with SQLite archiving and parallel subtitle cleaning"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = ["yt-dlp", "youtube", "subtitles", "archive", "cli"]
+authors = [{ name = "ChinmayShanbhag" }]
+
+[project.urls]
+Repository = "https://github.com/ChinmayShanbhag/ytsled"
+
+[tool.maturin]
+bindings = "bin"
+locked = true
+strip = true

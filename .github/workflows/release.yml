@@ -8,25 +8,65 @@ permissions:
   contents: read
 
 jobs:
+  metadata:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      image: ${{ steps.release.outputs.image }}
+      targets: ${{ steps.release.outputs.targets }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: release
+        name: Verify release metadata
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import tomllib
+          from pathlib import Path
+
+          cargo = tomllib.loads(Path("Cargo.toml").read_text())["package"]
+          python = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+          server = json.loads(Path("server.json").read_text())
+          version = cargo["version"]
+          if os.environ["GITHUB_REF_NAME"] != f"v{version}":
+              raise SystemExit("Release tag must match Cargo.toml")
+          for field in ("name", "version", "description", "readme", "license", "keywords"):
+              if cargo[field] != python[field]:
+                  raise SystemExit(f"Cargo and Python {field} differ")
+          if cargo["repository"] != python["urls"]["Repository"]:
+              raise SystemExit("Cargo and Python repository URLs differ")
+          if server["version"] != version or any(
+              package.get("version") != version for package in server["packages"]
+          ):
+              raise SystemExit("MCP manifest version must match Cargo.toml")
+
+          targets = [
+              ("windows-2025", "x86_64-pc-windows-msvc", "zip", "off"),
+              ("ubuntu-22.04", "x86_64-unknown-linux-gnu", "tar.gz", "2_28"),
+              ("ubuntu-22.04-arm", "aarch64-unknown-linux-gnu", "tar.gz", "2_28"),
+              ("macos-15-intel", "x86_64-apple-darwin", "tar.gz", "off"),
+              ("macos-15", "aarch64-apple-darwin", "tar.gz", "off"),
+          ]
+          matrix = {"include": [
+              {"runner": runner, "target": target, "archive": f"ytsled-{target}.{suffix}", "manylinux": manylinux}
+              for runner, target, suffix, manylinux in targets
+          ]}
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"version={version}", file=output)
+              print(f"image=ghcr.io/{os.environ['GITHUB_REPOSITORY'].lower()}", file=output)
+              print(f"targets={json.dumps(matrix)}", file=output)
+          PY
+
   build:
     name: Build ${{ matrix.target }}
+    needs: metadata
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - runner: windows-2025
-            target: x86_64-pc-windows-msvc
-            archive: ytsled-x86_64-pc-windows-msvc.zip
-          - runner: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            archive: ytsled-x86_64-unknown-linux-gnu.tar.gz
-          - runner: macos-15
-            target: aarch64-apple-darwin
-            archive: ytsled-aarch64-apple-darwin.tar.gz
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-            archive: ytsled-x86_64-apple-darwin.tar.gz
+      matrix: ${{ fromJSON(needs.metadata.outputs.targets) }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -61,23 +101,205 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-  publish:
+  wheels:
+    name: Build wheel for ${{ matrix.target }}
+    needs: metadata
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.metadata.outputs.targets) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: PyO3/maturin-action@v1.51.0
+        with:
+          command: build
+          args: --release --locked --out wheels
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          rust-toolchain: stable
+      - name: Install and smoke-test the wheel
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+        run: |
+          $wheels = @(Get-ChildItem -LiteralPath wheels -Filter '*.whl')
+          if ($wheels.Count -ne 1) { throw 'Expected one binary wheel' }
+          python -m pip install --disable-pip-version-check --no-deps $wheels[0].FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = ytsled --version
+          if ($LASTEXITCODE -ne 0 -or $version -ne "ytsled $env:VERSION") {
+            throw "Unexpected binary version from wheel: $version"
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.target }}
+          path: wheels/*.whl
+          compression-level: 0
+          if-no-files-found: error
+
+  publish-pypi:
+    name: Publish wheels to PyPI
+    needs: wheels
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-github:
     name: Publish GitHub release
-    needs: build
+    needs: [metadata, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
+          pattern: ytsled-*
           path: dist
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - name: Generate package manager manifests
+        run: python3 scripts/release_manifests.py dist "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
+      - uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            dist/ytsled-x86_64-pc-windows-msvc.zip
-            dist/ytsled-x86_64-unknown-linux-gnu.tar.gz
-            dist/ytsled-aarch64-apple-darwin.tar.gz
-            dist/ytsled-x86_64-apple-darwin.tar.gz
+            dist/ytsled-*.tar.gz
+            dist/ytsled-*.zip
+            dist/ytsled.rb
+            dist/ytsled.json
+      - name: Update Homebrew and Scoop repositories
+        env:
+          GH_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "TAP_GITHUB_TOKEN is unset. The manifests are attached to the release."
+            exit 0
+          fi
+          update() {
+            local repo="$1" path="$2" file="$3" current sha
+            gh api "repos/$repo" --silent
+            if current=$(gh api "repos/$repo/contents/$path" 2>&1); then
+              sha=$(jq -r .sha <<< "$current")
+              if [[ "$(jq -r .content <<< "$current" | tr -d '\n')" == "$(base64 -w0 "$file")" ]]; then
+                return
+              fi
+            elif ! grep -q '(HTTP 404)' <<< "$current"; then
+              printf '%s\n' "$current" >&2
+              return 1
+            fi
+            jq -n --arg message "Update ytsled to $GITHUB_REF_NAME" \
+              --arg content "$(base64 -w0 "$file")" --arg sha "${sha:-}" \
+              '{message:$message,content:$content} + (if $sha == "" then {} else {sha:$sha} end)' \
+              | gh api --method PUT "repos/$repo/contents/$path" --input - --silent
+          }
+          update "$GITHUB_REPOSITORY_OWNER/homebrew-tap" Formula/ytsled.rb dist/ytsled.rb
+          update "$GITHUB_REPOSITORY_OWNER/scoop-bucket" bucket/ytsled.json dist/ytsled.json
+
+  publish-container:
+    name: Publish Docker image to GHCR
+    needs: [metadata, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ytsled-*-unknown-linux-gnu.tar.gz
+          path: dist
+          merge-multiple: true
+      - name: Stage Linux release binaries
+        run: |
+          for mapping in amd64:x86_64 arm64:aarch64; do
+            arch="${mapping%:*}"
+            target="${mapping#*:}-unknown-linux-gnu"
+            mkdir -p "$RUNNER_TEMP/release-artifacts/$arch"
+            tar -xzf "dist/ytsled-$target.tar.gz" -C "$RUNNER_TEMP/release-artifacts/$arch" ytsled
+          done
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/metadata-action@v6
+        id: image
+        with:
+          images: ${{ needs.metadata.outputs.image }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=ref,event=tag
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          build-contexts: build=${{ runner.temp }}/release-artifacts
+          labels: ${{ steps.image.outputs.labels }}
+          tags: ${{ steps.image.outputs.tags }}
+          push: true
+      - name: Smoke-test the published image
+        env:
+          IMAGE: ${{ needs.metadata.outputs.image }}
+        run: |
+          docker run --rm "$IMAGE:$GITHUB_REF_NAME" doctor --json |
+            jq -e '.fts5 and .yt_dlp.available and .ffmpeg.available and .ffprobe.available'
+
+  publish-mcp:
+    name: Publish to the official MCP Registry
+    needs: [metadata, publish-github]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the MCP Publisher CLI
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download v1.8.21 --repo modelcontextprotocol/registry \
+            --pattern mcp-publisher_linux_amd64.tar.gz --dir "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"
+          echo 'ca2e5b24e8fc2718be4bb58ab086b39b7d60c79840c24b2057bc3f36d6ab2a59  mcp-publisher_linux_amd64.tar.gz' | sha256sum --check
+          tar -xzf mcp-publisher_linux_amd64.tar.gz mcp-publisher
+      - name: Wait for the matching crate to become public
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+        run: |
+          for attempt in {1..20}; do
+            if curl --silent --fail "https://index.crates.io/yt/sl/ytsled" |
+              jq -se --arg version "$VERSION" 'any(.[]; .vers == $version and (.yanked | not))' >/dev/null; then
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "Publish ytsled $VERSION to crates.io before rerunning this job." >&2
+          exit 1
+      - name: Publish server manifest
+        run: |
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher" publish server.json

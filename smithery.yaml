@@ -1,0 +1,15 @@
+# Legacy Smithery stdio configuration for a locally installed ytsled executable.
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      database:
+        type: string
+        description: Path to the local ytsled archive database.
+        default: ytsled.db
+  commandFunction: |-
+    (config) => ({
+      command: "ytsled",
+      args: ["--database", config.database || "ytsled.db", "mcp"]
+    })
