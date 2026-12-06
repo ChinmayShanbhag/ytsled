@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 <!-- badges:end -->
 
-`ytsled` is a Rust command-line companion to `yt-dlp` for archiving channels and building searchable transcript datasets. yt-dlp extracts and downloads media and subtitles. ytsled cleans captions, aligns chapters, indexes transcripts in SQLite, and exposes the local archive through search, MCP, and a terminal interface.
+`ytsled` builds searchable transcript archives from YouTube, Twitch, Vimeo, Nebula, and the sites covered by [yt-dlp’s 1,800+ extractors](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md). yt-dlp handles extraction and downloads. ytsled indexes multilingual captions, preserves source URLs and chapters, and exposes the archive through search, MCP, a terminal UI, and offline exports. Live extraction depends on the installed yt-dlp version and the source site.
 
 ## Installation
 
@@ -38,7 +38,7 @@ Extract the archive and put the executable in a directory on your `PATH`.
 
 ### Build from source
 
-Source builds and `cargo install` require a current stable Rust toolchain and the platform's C build tools for bundled SQLite and rustls's cryptography backend.
+Source builds and `cargo install` require a current stable Rust toolchain and the platform's C build tools for bundled SQLite.
 
 ```sh
 git clone https://github.com/ChinmayShanbhag/ytsled.git
@@ -51,6 +51,15 @@ Install [yt-dlp](https://github.com/yt-dlp/yt-dlp#installation) for `sync` and p
 ## Usage
 
 The default archive is `ytsled.db` in the working directory. Use `--database PATH` to choose a different archive.
+
+### Check your environment
+
+```sh
+ytsled doctor
+ytsled --database ./archive.db doctor --json
+```
+
+Doctor checks the executables on your `PATH`, the yt-dlp version, SQLite and FTS5, and the database location, size, and free disk space. It reports missing tools with install hints and works before a database exists.
 
 ### Sync a channel or playlist
 
@@ -68,7 +77,14 @@ ytsled sync "https://www.youtube.com/@RustVideos/videos" --since 7 --max-videos 
 
 `--max-videos` limits the first playlist entries inspected by yt-dlp, including IDs already archived. `--since` uses an inclusive UTC date cutoff. ytsled resolves missing dates and caches those it finds. Videos with unknown dates are filtered when `--since` is set.
 
-Private or unavailable entries and videos without a matching caption track are recorded as `skipped`. Extraction or download errors become `failed`, and the batch continues. Failed and interrupted videos are retried on the next sync. Date-filtered entries can be picked up by a wider or unfiltered sync. Use a separate archive for different caption output settings.
+Private or unavailable entries and videos without a matching caption track are recorded as `skipped`. Extraction or download errors become `failed`, and the batch continues. Failed and interrupted videos are retried on the next sync. Date-filtered entries can be picked up by a wider or unfiltered sync.
+
+Pass site or download options directly to yt-dlp using shell-style quoting within the argument string.
+
+```sh
+ytsled sync "https://www.twitch.tv/example/videos" --ytdlp-args "--cookies-from-browser chrome --sleep-interval 3"
+ytsled sync "https://vimeo.com/76979871" --media --ytdlp-args "-f 'best[height<=720]'"
+```
 
 Add `--media` on the initial sync to also download video or audio to the output directory's `media/` folder. Some formats require FFmpeg.
 
@@ -91,6 +107,15 @@ ytsled ingest "./Example video [dQw4w9WgXcQ].mp4" --nfo
 
 The hook reads the video ID from the matching `.info.json` or yt-dlp's default `Title [ID]` filename. It cleans matching adjacent VTT and SRT files in place, writes a `.jsonl` transcript next to each, and records the downloaded ID in SQLite. Use `--write-info-json` with custom filenames.
 
+### Transcribe media when subtitles are missing
+
+```sh
+ytsled ingest "./Recording [meeting01].wav" --transcribe-cmd "whisper-cli -m base.bin -ovtt -of {output} {input}"
+ytsled sync "VIDEO_URL" --ytdlp-args "-f bestaudio" --transcribe-cmd "my-transcriber {input} {output}"
+```
+
+The command runs as an executable with arguments. `{input}` expands to the absolute media path and `{output}` to the path without its extension. Have the command write VTT or SRT beside the input, such as `{output}.en.vtt` or the default `{input}.vtt` from Whisper. Use a transcriber or wrapper that accepts your media format. Sync downloads media for the fallback when yt-dlp advertises no caption tracks, and it rechecks earlier no-caption skips when the fallback is configured.
+
 ### Clean existing subtitles
 
 Put your VTT or SRT files under `captions/`, then choose an output format.
@@ -99,9 +124,10 @@ Put your VTT or SRT files under `captions/`, then choose an output format.
 ytsled clean-subs ./captions --output ./dataset --format jsonl
 ytsled clean-subs ./captions --output ./markdown --format md --timestamps
 ytsled clean-subs ./captions --output ./text --format txt
+ytsled clean-subs ./captions --output ./spanish --format jsonl --lang es
 ```
 
-`--format jsonl` combines all inputs into `transcripts.jsonl` with one record per source file. Each record has a video ID, title, full text, and deduplicated segments with start and end times in seconds. For `Title [ID].en.vtt` names, the title and ID come from the filename. Other files use the filename stem for both fields.
+`--format jsonl` combines the selected inputs into `transcripts.jsonl` with one record per source file. Each record has a video ID, title, language, full text, and timed segments. A suffix such as `.en`, `.ja`, or `.pt-BR` identifies the track. Unlabeled tracks use `und`. SQLite stores one track per video and language. `--lang` matches the normalized code exactly.
 
 `--format txt` and `--format md` mirror the source directory structure and append the output extension to each filename, so `clip.srt` and `clip.vtt` produce distinct files. Add `--timestamps` to include segment start times.
 
@@ -117,10 +143,10 @@ Chunk mode writes one JSONL record per overlapping window with `video_id`, `titl
 
 ```sh
 ytsled search "async rust" --channel "Rust" --limit 10
-ytsled search "memory safety" --json
+ytsled search "memory safety" --lang en --json
 ```
 
-SQLite FTS5 ranks transcript matches and returns snippets, chapter titles, and timestamped video links. `sync`, `clean-subs`, and `ingest` maintain the search index. The index keeps a canonical transcript for each video ID. Opening an older archive indexes its available transcript files during migration.
+SQLite FTS5 ranks transcript matches and returns snippets, chapter titles, languages, and timestamped video links. It uses YouTube and Twitch query parameters and Vimeo or generic time fragments. Opening an older archive migrates its saved tracks. Run `reindex` to recover languages and source URLs from the sidecars and subtitles you have.
 
 #### Optional semantic search
 
@@ -146,18 +172,23 @@ Semantic builds use FastEmbed with the AllMiniLM-L6-v2 model and fuse cosine sim
 }
 ```
 
-The server exposes `search_archive`, `get_transcript`, `list_channels`, and `archive_stats`.
+The server exposes `search_archive`, `get_transcript`, `list_channels`, and `archive_stats`. Pass `lang` to either transcript tool to select a language.
 
 ### Run a watchlist
 
 ```sh
 ytsled watch --init
 ytsled watch --config ytsled.toml
+ytsled watch --config ytsled.toml --ytdlp-args "--sleep-interval 3"
 ```
 
 Add one `[[channels]]` block per source. Paths are relative to the configuration file. The watchlist syncs each source in order and can export `jsonl`, `md`, `nfo`, and `obsidian`.
 
 ```toml
+# Optional defaults, also configurable per source.
+ytdlp_args = "--sleep-interval 3"
+# transcribe_cmd = "my-transcriber {input} {output}"
+
 [[channels]]
 url = "https://www.youtube.com/@RustVideos/videos"
 since = 7
@@ -168,15 +199,29 @@ chunk_words = 250
 chunk_overlap = 30
 ```
 
+The command-line options `--ytdlp-args` and `--transcribe-cmd` override the corresponding watchlist settings for that run.
+
 ### Export metadata and a wiki
 
 ```sh
 ytsled export-nfo ./downloads
 ytsled export-wiki --output ./vault --format obsidian
-ytsled export-wiki --output ./wiki --format html
+ytsled export-wiki --output ./wiki --format html --lang en
 ```
 
 NFO export writes XML sidecars beside existing `.info.json` files for media-library readers that support local NFO metadata. The Obsidian export creates video and channel notes with frontmatter, backlinks, chapters, and timestamp links. The HTML export creates a single searchable `index.html` that opens offline.
+
+### Reindex a local archive and pack context
+
+```sh
+ytsled reindex ./downloads
+ytsled pack --query "memory safety" --channel "Rust" --lang en --max-tokens 12000 --output context.md
+ytsled pack --lang en --max-tokens 32000 --output context.xml
+```
+
+`reindex` reads local `.info.json`, VTT, and SRT files in parallel and updates the SQLite index in batches without network access. It reports unreadable or empty captions on stderr and keeps unrelated archive records.
+
+`pack` bundles matching tracks with source metadata, chapters, and timestamped links. The output extension selects Markdown or XML. The estimated token budget uses four UTF-8 bytes per token and counts the file’s markup. Actual token counts vary by model and language. The pack includes only whole cues that fit and reports the estimated tokens and number of distinct videos.
 
 ### Inspect the archive
 
@@ -186,7 +231,7 @@ ytsled dedupe --dry-run --input ./downloads
 ytsled tui
 ```
 
-`stats` reports archive duration, storage, transcript coverage, and top channels. `dedupe` reports repeated IDs across sources, title-and-duration matches, and orphaned sidecars. It leaves source files intact. In the TUI, use `Tab` to switch views, `j`/`k` or arrows to navigate, `/` to search, `r` to retry the selected failed item, and `q` to quit.
+`stats` reports archive duration, storage, transcript coverage, and top channels. `dedupe` reports repeated IDs across sources, title-and-duration matches, and orphaned sidecars. It leaves source files intact. Use `--json` with either command for structured stdout. In the TUI, use `Tab` to switch views, `j`/`k` or arrows to navigate, `/` to search, `r` to retry the selected failed item, and `q` to quit.
 
 ## Terminal demo
 

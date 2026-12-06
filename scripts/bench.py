@@ -152,6 +152,7 @@ def clean_vtt(path):
     return {
         "video_id": path.stem,
         "title": path.stem,
+        "language": "und",
         "text": " ".join(segment["text"] for segment in segments),
         "segments": segments,
     }

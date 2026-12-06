@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use ytsled::transcripts::normalize_language;
 
 use crate::{db::Archive, library, metadata::Metadata, search};
 
@@ -102,7 +103,7 @@ fn tools() -> Vec<Value> {
         json!({
             "name":"search_archive","description":"Search indexed transcript segments",
             "inputSchema":{"type":"object","required":["query"],"properties":{
-                "query":{"type":"string"}, "channel":{"type":"string"},
+                "query":{"type":"string"}, "channel":{"type":"string"}, "lang":{"type":"string"},
                 "limit":{"type":"integer","minimum":1,"maximum":1000},
                 "semantic":{"type":"boolean","description":"Use hybrid embeddings when the server is built with semantic support"}
             }}
@@ -110,7 +111,7 @@ fn tools() -> Vec<Value> {
         json!({
             "name":"get_transcript","description":"Get a video's cleaned transcript and chapters",
             "inputSchema":{"type":"object","required":["video_id"],"properties":{
-                "video_id":{"type":"string"}, "include_timestamps":{"type":"boolean","default":true}
+                "video_id":{"type":"string"}, "lang":{"type":"string"}, "include_timestamps":{"type":"boolean","default":true}
             }}
         }),
         json!({
@@ -128,6 +129,7 @@ fn tools() -> Vec<Value> {
 struct SearchArgs {
     query: String,
     channel: Option<String>,
+    lang: Option<String>,
     limit: Option<usize>,
     #[serde(default)]
     semantic: bool,
@@ -136,6 +138,7 @@ struct SearchArgs {
 #[derive(Deserialize)]
 struct TranscriptArgs {
     video_id: String,
+    lang: Option<String>,
     include_timestamps: Option<bool>,
 }
 
@@ -148,15 +151,19 @@ fn call(database: &Path, name: &str, args: Value) -> Result<Value> {
         "search_archive" => {
             let args: SearchArgs = arguments(args)?;
             Ok(
-                json!({"matches":search::find(database, &args.query, args.channel.as_deref(), args.limit.unwrap_or(20), args.semantic)?}),
+                json!({"matches":search::find(database, &args.query, args.channel.as_deref(), args.lang.as_deref().map(normalize_language).as_deref(), args.limit.unwrap_or(20), args.semantic)?}),
             )
         }
         "get_transcript" => {
             let args: TranscriptArgs = arguments(args)?;
             ensure!(!args.video_id.trim().is_empty(), "video_id is empty");
             let db = Archive::read(database)?;
-            let transcript = library::transcript(&db, &args.video_id)?
-                .context("video has no indexed transcript")?;
+            let transcript = library::transcript(
+                &db,
+                &args.video_id,
+                args.lang.as_deref().map(normalize_language).as_deref(),
+            )?
+            .context("video has no indexed transcript")?;
             let raw: Option<String> = db.query_row(
                 "SELECT (SELECT metadata FROM video_details WHERE video_id = ?1)",
                 [&args.video_id],
@@ -171,13 +178,14 @@ fn call(database: &Path, name: &str, args: Value) -> Result<Value> {
             if args.include_timestamps.unwrap_or(true) {
                 Ok(json!({
                     "video_id": transcript.video_id, "title": transcript.title, "text": transcript.text,
-                    "segments": transcript.segments, "chapters": chapters,
+                    "language": transcript.language, "segments": transcript.segments, "chapters": chapters,
                 }))
             } else {
                 Ok(json!({
                     "video_id": transcript.video_id,
                     "title": transcript.title,
                     "text": transcript.text,
+                    "language": transcript.language,
                     "chapters": chapters.into_iter().map(|chapter| chapter.title).collect::<Vec<_>>(),
                     "segments": transcript.segments.into_iter().map(|segment| {
                         json!({"chapter_title":segment.chapter_title,"text":segment.text})

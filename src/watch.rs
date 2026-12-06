@@ -27,6 +27,8 @@ chunk_overlap = 30
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    ytdlp_args: Option<String>,
+    transcribe_cmd: Option<String>,
     channels: Vec<Channel>,
 }
 
@@ -43,6 +45,8 @@ struct Channel {
     chunk_overlap: Option<usize>,
     language: Option<String>,
     yt_dlp: Option<PathBuf>,
+    ytdlp_args: Option<String>,
+    transcribe_cmd: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -62,6 +66,8 @@ pub(crate) async fn run(
     database: PathBuf,
     path: PathBuf,
     init: bool,
+    ytdlp_args: Option<String>,
+    transcribe_cmd: Option<String>,
     shutdown: CancellationToken,
 ) -> Result<()> {
     if init {
@@ -107,6 +113,14 @@ pub(crate) async fn run(
         args.since = entry.since;
         args.max_videos = entry.max_videos;
         args.nfo = entry.formats.contains(&Format::Nfo);
+        args.ytdlp_args = ytdlp_args
+            .clone()
+            .or(entry.ytdlp_args)
+            .or_else(|| config.ytdlp_args.clone());
+        args.transcribe_cmd = transcribe_cmd
+            .clone()
+            .or(entry.transcribe_cmd)
+            .or_else(|| config.transcribe_cmd.clone());
         if let Some(language) = entry.language {
             args.language = language;
         }

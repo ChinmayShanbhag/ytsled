@@ -14,6 +14,7 @@ pub(crate) fn find(
     path: &Path,
     query: &str,
     channel: Option<&str>,
+    language: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Hit>> {
     let archive = Archive::open(path)?;
@@ -33,14 +34,14 @@ pub(crate) fn find(
         let page = {
             let mut statement = db.prepare(&format!(
                 "SELECT f.rowid, f.video_id, {CHANNEL}, f.title, f.chapter_title, f.start_sec, f.end_sec,
-                        f.text, e.vector
+                        f.text, f.language, COALESCE(v.webpage_url,d.url), v.extractor, e.vector
                  FROM transcripts_fts f JOIN videos v ON v.id = f.video_id
                  LEFT JOIN video_details d ON d.video_id = v.id
                  LEFT JOIN embeddings e ON e.segment_id = f.rowid
-                 WHERE f.rowid > ?1 AND ({CHANNEL_MATCH}) ORDER BY f.rowid LIMIT 128"
+                 WHERE f.rowid > ?1 AND ({CHANNEL_MATCH}) AND (?3 IS NULL OR f.language = ?3) ORDER BY f.rowid LIMIT 128"
             ))?;
-            let mapped = statement.query_map(params![cursor, channel], |row| {
-                Ok((search::hit(row)?, row.get::<_, Option<Vec<u8>>>(8)?))
+            let mapped = statement.query_map(params![cursor, channel, language], |row| {
+                Ok((search::hit(row)?, row.get::<_, Option<Vec<u8>>>(11)?))
             })?;
             mapped.collect::<rusqlite::Result<Vec<_>>>()?
         };
@@ -97,7 +98,7 @@ pub(crate) fn find(
             .sort_by(|(a, hit_a), (b, hit_b)| b.total_cmp(a).then(hit_a.row_id.cmp(&hit_b.row_id)));
         dense.truncate(candidates);
     }
-    let lexical = search::lexical(db, query, channel, candidates)?;
+    let lexical = search::lexical(db, query, channel, language, candidates)?;
     let mut fused = HashMap::<i64, (f64, Hit)>::new();
     for ranking in [lexical, dense.into_iter().map(|(_, hit)| hit).collect()] {
         for (rank, hit) in ranking.into_iter().enumerate() {

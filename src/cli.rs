@@ -25,12 +25,16 @@ pub(crate) enum Command {
         file_path: PathBuf,
         #[arg(long)]
         nfo: bool,
+        #[arg(long)]
+        transcribe_cmd: Option<String>,
     },
     /// Search the local transcript index.
     Search {
         query: String,
         #[arg(long)]
         channel: Option<String>,
+        #[arg(long)]
+        lang: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: usize,
         #[arg(long)]
@@ -46,6 +50,10 @@ pub(crate) enum Command {
         config: PathBuf,
         #[arg(long)]
         init: bool,
+        #[arg(long, allow_hyphen_values = true)]
+        ytdlp_args: Option<String>,
+        #[arg(long)]
+        transcribe_cmd: Option<String>,
     },
     /// Generate media-server NFO metadata from existing .info.json files.
     ExportNfo { input: PathBuf },
@@ -55,7 +63,18 @@ pub(crate) enum Command {
         output: PathBuf,
         #[arg(long, value_enum, default_value = "obsidian")]
         format: WikiFormat,
+        #[arg(long)]
+        lang: Option<String>,
     },
+    /// Check external tools, bundled SQLite, and archive storage.
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Index local metadata and subtitles without contacting any sites.
+    Reindex { archive_dir: PathBuf },
+    /// Bundle archive transcripts into a token-budgeted Markdown or XML file.
+    Pack(crate::pack::Args),
     /// Print archive coverage, duration, and storage totals.
     Stats {
         #[arg(long)]
@@ -98,6 +117,8 @@ pub(crate) enum Command {
         /// Words shared by consecutive chunks.
         #[arg(long, default_value_t = 30, requires = "chunk_words")]
         chunk_overlap: usize,
+        #[arg(long)]
+        lang: Option<String>,
     },
 }
 
@@ -134,6 +155,14 @@ pub(crate) struct SyncArgs {
     /// Path to the yt-dlp executable.
     #[arg(long, default_value = "yt-dlp")]
     pub yt_dlp: PathBuf,
+
+    /// Additional yt-dlp options, split with shell-style quoting.
+    #[arg(long, allow_hyphen_values = true)]
+    pub ytdlp_args: Option<String>,
+
+    /// Local command template to produce captions when none are available.
+    #[arg(long)]
+    pub transcribe_cmd: Option<String>,
 }
 
 impl SyncArgs {
@@ -148,6 +177,8 @@ impl SyncArgs {
             since: None,
             max_videos: None,
             yt_dlp: PathBuf::from("yt-dlp"),
+            ytdlp_args: None,
+            transcribe_cmd: None,
         }
     }
 }

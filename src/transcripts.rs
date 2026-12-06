@@ -15,6 +15,8 @@ pub struct Segment {
 pub struct Transcript {
     pub video_id: String,
     pub title: String,
+    #[serde(default = "undefined_language")]
+    pub language: String,
     pub text: String,
     pub segments: Vec<Segment>,
 }
@@ -23,6 +25,8 @@ pub struct Transcript {
 pub struct Chunk {
     pub video_id: String,
     pub title: String,
+    #[serde(default = "undefined_language")]
+    pub language: String,
     pub chunk_index: usize,
     pub start: f64,
     pub end: f64,
@@ -65,6 +69,7 @@ impl Chunking {
         }
         let mut chunks = self.windows(&transcript.video_id, &transcript.title, &words);
         for chunk in &mut chunks {
+            chunk.language.clone_from(&transcript.language);
             chunk.chapter_title = transcript
                 .segments
                 .iter()
@@ -84,6 +89,7 @@ impl Chunking {
             chunks.push(Chunk {
                 video_id: video_id.to_owned(),
                 title: title.to_owned(),
+                language: undefined_language(),
                 chunk_index: chunks.len(),
                 start: window
                     .iter()
@@ -123,10 +129,38 @@ impl Transcript {
         Self {
             video_id,
             title,
+            language: undefined_language(),
             text,
             segments,
         }
     }
+}
+
+fn undefined_language() -> String {
+    "und".into()
+}
+
+/// Split a subtitle stem into its video name and optional language suffix.
+pub fn subtitle_name(stem: &str) -> (&str, &str) {
+    stem.rsplit_once('.')
+        .filter(|(name, code)| !name.is_empty() && is_language_code(code))
+        .unwrap_or((stem, "und"))
+}
+
+fn is_language_code(code: &str) -> bool {
+    let mut parts = code.split(['-', '_']);
+    let Some(primary) = parts.next() else {
+        return false;
+    };
+    (2..=3).contains(&primary.len())
+        && primary.bytes().all(|byte| byte.is_ascii_alphabetic())
+        && parts.all(|part| {
+            (1..=8).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+}
+
+pub fn normalize_language(code: &str) -> String {
+    code.trim().replace('_', "-").to_ascii_lowercase()
 }
 
 /// Parse WebVTT and SubRip cues and remove words repeated by rolling captions.

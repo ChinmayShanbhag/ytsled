@@ -64,7 +64,7 @@ impl Archive {
             .with_context(|| format!("opening archive {}", path.display()))?;
         connection.busy_timeout(Duration::from_secs(5))?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure!(version <= 3, "unsupported archive schema version {version}");
+        ensure!(version <= 4, "unsupported archive schema version {version}");
         if version < 2 {
             let migration = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let existing: bool = migration.query_row(
@@ -89,6 +89,9 @@ impl Archive {
         if version < 3 {
             migrate_search(&mut connection)?;
         }
+        if version < 4 {
+            migrate_tracks(&mut connection)?;
+        }
         Ok(Self {
             connection,
             _lock: lock,
@@ -107,12 +110,12 @@ impl Archive {
         };
         let connection = connect()?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version < 3 {
+        if version < 4 {
             drop(connection);
             drop(Self::open(path)?);
             return connect();
         }
-        ensure!(version == 3, "unsupported archive schema version {version}");
+        ensure!(version == 4, "unsupported archive schema version {version}");
         Ok(connection)
     }
 
@@ -164,6 +167,7 @@ impl Archive {
         catalog: Vec<Video>,
         cutoff: Option<&str>,
         source: Option<&str>,
+        retry_no_captions: bool,
     ) -> Result<Vec<Video>> {
         let transaction = self
             .connection
@@ -182,7 +186,8 @@ impl Archive {
                     status = 'pending',
                     transcript_path = NULL,
                     skip_reason = NULL
-                 WHERE (videos.status IN ('pending', 'failed') OR videos.skip_reason = 'date')
+                 WHERE (videos.status IN ('pending', 'failed') OR videos.skip_reason = 'date'
+                        OR (?8 AND videos.skip_reason = 'no_captions'))
                  AND (?6 IS NULL OR COALESCE(excluded.upload_date, videos.upload_date) IS NULL
                      OR COALESCE(excluded.upload_date, videos.upload_date) >= ?6 OR ?7)
                  RETURNING upload_date",
@@ -208,6 +213,7 @@ impl Archive {
                             video.duration,
                             cutoff,
                             video.unavailable,
+                            retry_no_captions,
                         ],
                         |row| row.get::<_, Option<String>>(0),
                     )
@@ -321,9 +327,54 @@ fn migrate_search(connection: &mut Connection) -> Result<()> {
          );
          CREATE TABLE embeddings (segment_id INTEGER PRIMARY KEY, vector BLOB NOT NULL);",
     )?;
+    migration.pragma_update(None, "user_version", 3)?;
+    migration
+        .commit()
+        .context("migrating transcript search index")
+}
+
+fn migrate_tracks(connection: &mut Connection) -> Result<()> {
+    let migration = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for column in ["webpage_url", "extractor"] {
+        let exists: bool = migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('videos') WHERE name = ?1)",
+            [column],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            migration.execute_batch(&format!("ALTER TABLE videos ADD COLUMN {column} TEXT"))?;
+        }
+    }
+    migration.execute_batch(
+        "UPDATE videos SET
+            webpage_url = COALESCE(webpage_url, (SELECT json_extract(metadata, '$.webpage_url')
+                FROM video_details WHERE video_id = videos.id)),
+            extractor = COALESCE(extractor, (SELECT json_extract(metadata, '$.extractor')
+                FROM video_details WHERE video_id = videos.id));
+         ALTER TABLE documents RENAME TO documents_v3;
+         CREATE TABLE documents (
+            video_id TEXT NOT NULL, language TEXT NOT NULL DEFAULT 'und',
+            transcript TEXT NOT NULL, PRIMARY KEY(video_id, language)
+         );
+         INSERT INTO documents (video_id, transcript) SELECT video_id, transcript FROM documents_v3;
+         DROP TABLE documents_v3;
+         ALTER TABLE segment_keys ADD COLUMN language TEXT NOT NULL DEFAULT 'und';
+         DROP INDEX segment_video;
+         CREATE INDEX segment_video ON segment_keys(video_id, language);
+         ALTER TABLE transcripts_fts RENAME TO transcripts_fts_v3;
+         CREATE VIRTUAL TABLE transcripts_fts USING fts5(
+            video_id UNINDEXED, channel_id UNINDEXED, title, chapter_title, start_sec UNINDEXED,
+            end_sec UNINDEXED, text, language UNINDEXED, tokenize='unicode61'
+         );
+         INSERT INTO transcripts_fts (rowid, video_id, channel_id, title, chapter_title, start_sec, end_sec, text, language)
+           SELECT rowid, video_id, channel_id, title, chapter_title, start_sec, end_sec, text, 'und'
+           FROM transcripts_fts_v3;
+         DROP TABLE transcripts_fts_v3;",
+    )?;
     {
         let mut statement = migration.prepare(
-            "SELECT id, channel_id, transcript_path FROM videos WHERE transcript_path IS NOT NULL",
+            "SELECT id, channel_id, transcript_path FROM videos v WHERE transcript_path IS NOT NULL AND NOT EXISTS
+             (SELECT 1 FROM documents WHERE video_id = v.id)",
         )?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
@@ -337,13 +388,21 @@ fn migrate_search(connection: &mut Connection) -> Result<()> {
             }
         }
     }
-    migration.pragma_update(None, "user_version", 3)?;
+    migration.pragma_update(None, "user_version", 4)?;
     migration
         .commit()
-        .context("migrating transcript search index")
+        .context("migrating archive language tracks")
 }
 
 pub(crate) fn save_metadata(connection: &Connection, id: &str, metadata: &Metadata) -> Result<()> {
+    let extractor = metadata
+        .extractor
+        .as_deref()
+        .or(metadata.extractor_key.as_deref());
+    connection.execute(
+        "UPDATE videos SET webpage_url = COALESCE(?2, webpage_url), extractor = COALESCE(?3, extractor)
+         WHERE id = ?1", params![id, metadata.webpage_url, extractor],
+    )?;
     let mut value = serde_json::to_value(metadata)?;
     if let Some(object) = value.as_object_mut() {
         object.retain(|_, value| !value.is_null());
@@ -371,41 +430,43 @@ pub(crate) fn index_transcript(
     transcript: &Transcript,
     channel: Option<&str>,
 ) -> Result<()> {
+    let language = &transcript.language;
     let serialized = serde_json::to_string(transcript)?;
     let mutated = connection.execute(
-        "INSERT INTO documents (video_id, transcript) VALUES (?1, ?2)
-         ON CONFLICT(video_id) DO UPDATE SET transcript = excluded.transcript
+        "INSERT INTO documents (video_id, language, transcript) VALUES (?1, ?2, ?3)
+         ON CONFLICT(video_id, language) DO UPDATE SET transcript = excluded.transcript
          WHERE documents.transcript <> excluded.transcript",
-        params![transcript.video_id, serialized],
+        params![transcript.video_id, language, serialized],
     )?;
     if mutated == 0 {
         connection.execute(
             "UPDATE transcripts_fts SET channel_id = COALESCE(?1, channel_id)
-             WHERE rowid IN (SELECT id FROM segment_keys WHERE video_id = ?2)
+             WHERE rowid IN (SELECT id FROM segment_keys WHERE video_id = ?2 AND language = ?3)
              AND ?1 IS NOT NULL AND channel_id IS NOT ?1",
-            params![channel, transcript.video_id],
+            params![channel, transcript.video_id, language],
         )?;
         return Ok(());
     }
     connection.execute(
-        "DELETE FROM embeddings WHERE segment_id IN (SELECT id FROM segment_keys WHERE video_id = ?1)",
-        [&transcript.video_id],
+        "DELETE FROM embeddings WHERE segment_id IN (SELECT id FROM segment_keys WHERE video_id = ?1 AND language = ?2)",
+        params![transcript.video_id, language],
     )?;
     connection.execute(
-        "DELETE FROM transcripts_fts WHERE rowid IN (SELECT id FROM segment_keys WHERE video_id = ?1)",
-        [&transcript.video_id],
+        "DELETE FROM transcripts_fts WHERE rowid IN (SELECT id FROM segment_keys WHERE video_id = ?1 AND language = ?2)",
+        params![transcript.video_id, language],
     )?;
     connection.execute(
-        "DELETE FROM segment_keys WHERE video_id = ?1",
-        [&transcript.video_id],
+        "DELETE FROM segment_keys WHERE video_id = ?1 AND language = ?2",
+        params![transcript.video_id, language],
     )?;
-    let mut key = connection.prepare("INSERT INTO segment_keys (video_id) VALUES (?1)")?;
+    let mut key =
+        connection.prepare("INSERT INTO segment_keys (video_id, language) VALUES (?1, ?2)")?;
     let mut insert = connection.prepare(
-        "INSERT INTO transcripts_fts (rowid, video_id, channel_id, title, chapter_title, start_sec, end_sec, text)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO transcripts_fts (rowid, video_id, channel_id, title, chapter_title, start_sec, end_sec, text, language)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     )?;
     for segment in &transcript.segments {
-        key.execute([&transcript.video_id])?;
+        key.execute(params![transcript.video_id, language])?;
         insert.execute(params![
             connection.last_insert_rowid(),
             transcript.video_id,
@@ -415,6 +476,7 @@ pub(crate) fn index_transcript(
             segment.start,
             segment.end,
             segment.text,
+            language,
         ])?;
     }
     Ok(())
@@ -486,7 +548,7 @@ mod tests {
                 .collect()
         };
         let mut archive = Archive::open(&path)?;
-        let pending = archive.stage(catalog(), None, None)?;
+        let pending = archive.stage(catalog(), None, None, false)?;
         assert_eq!(
             pending
                 .iter()
@@ -499,7 +561,7 @@ mod tests {
         drop(archive);
 
         let mut archive = Archive::open(&path)?;
-        let pending = archive.stage(catalog(), None, None)?;
+        let pending = archive.stage(catalog(), None, None, false)?;
         assert_eq!(
             pending
                 .iter()
@@ -508,7 +570,7 @@ mod tests {
             ["failed", "interrupted"]
         );
         archive.complete(&pending[0], Some(Path::new("new.jsonl")))?;
-        assert_eq!(archive.stage(catalog(), None, None)?.len(), 1);
+        assert_eq!(archive.stage(catalog(), None, None, false)?.len(), 1);
         let preserved: (String, String, String) = archive.connection.query_row(
             "SELECT title, transcript_path, created_at FROM videos WHERE id = 'done'",
             [],

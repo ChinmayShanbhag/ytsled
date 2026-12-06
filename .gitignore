@@ -7,6 +7,7 @@
 /transcripts/
 /ytsled_stress_test*/
 /ytsled_v030_test*/
+/ytsled_v040_test*/
 /.fastembed_cache/
 /assets/demo.gif
 *.part

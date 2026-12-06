@@ -7,7 +7,7 @@ use crate::{
     exporter::{video_file_stem, write_atomic},
     library::Entry,
     nfo::iso_date,
-    search::{link, timestamp},
+    search::timestamp,
 };
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -27,7 +27,8 @@ pub(crate) fn export(entries: &[Entry], output: &Path, format: WikiFormat) -> Re
 
 fn obsidian(entries: &[Entry], output: &Path) -> Result<()> {
     let mut channels = BTreeMap::<&str, Vec<&Entry>>::new();
-    for entry in entries {
+    for tracks in entries.chunk_by(|a, b| a.id == b.id) {
+        let entry = &tracks[0];
         let channel = entry.channel.as_deref().unwrap_or("Unknown");
         channels.entry(channel).or_default().push(entry);
         let path = output.join(format!("{}.md", video_file_stem(&entry.id)));
@@ -51,7 +52,15 @@ fn obsidian(entries: &[Entry], output: &Path) -> Result<()> {
                 channel_key(channel),
                 md(channel).replace('|', "&#124;")
             )?;
-            markdown_transcript(writer, entry)
+            for track in tracks {
+                if tracks.len() > 1
+                    && let Some(transcript) = &track.transcript
+                {
+                    writeln!(writer, "**Language:** {}\n", md(&transcript.language))?;
+                }
+                markdown_transcript(writer, track)?;
+            }
+            Ok(())
         })?;
     }
     for (channel, entries) in channels {
@@ -78,7 +87,7 @@ fn channel_key(channel: &str) -> String {
     format!("channel-{}", video_file_stem(channel))
 }
 
-fn md(text: &str) -> String {
+pub(crate) fn md(text: &str) -> String {
     html_escape::encode_text(text)
         .replace(['\r', '\n'], " ")
         .replace('[', "\\[")
@@ -89,19 +98,19 @@ pub(crate) fn markdown_transcript(writer: &mut dyn Write, entry: &Entry) -> Resu
     if let Some(transcript) = &entry.transcript {
         let mut last = None;
         for segment in &transcript.segments {
-            let chapter = segment.chapter_title.as_deref();
-            if chapter != last {
-                writeln!(writer, "## {}\n", md(chapter.unwrap_or("Transcript")))?;
-                last = chapter;
+            let chapter = segment.chapter_title.as_deref().unwrap_or("Transcript");
+            if Some(chapter) != last {
+                writeln!(writer, "## {}\n", md(chapter))?;
+                last = Some(chapter);
             }
             let time = timestamp(segment.start);
             let label = time.strip_prefix("00:").unwrap_or(&time);
-            writeln!(
-                writer,
-                "[{label}]({}) {}\n",
-                link(&entry.id, segment.start),
-                md(&segment.text)
-            )?;
+            let link = entry.link(segment.start);
+            if link.is_empty() {
+                writeln!(writer, "{label} {}\n", md(&segment.text))?;
+            } else {
+                writeln!(writer, "[{label}]({link}) {}\n", md(&segment.text))?;
+            }
         }
     }
     Ok(())
@@ -121,7 +130,8 @@ summary { cursor: pointer; font-weight: 600; }
 <br><input type="search" id="query" autocomplete="off">
 <p id="count" aria-live="polite"></p><section id="archive">
 "#)?;
-    for entry in entries {
+    for tracks in entries.chunk_by(|a, b| a.id == b.id) {
+        let entry = &tracks[0];
         writeln!(
             writer,
             "<details><summary>{}</summary>",
@@ -130,25 +140,33 @@ summary { cursor: pointer; font-weight: 600; }
         if let Some(channel) = &entry.channel {
             writeln!(writer, "<p>{}</p>", html_escape::encode_text(channel))?;
         }
-        if let Some(transcript) = &entry.transcript {
-            let mut last = None;
-            for segment in &transcript.segments {
-                let chapter = segment.chapter_title.as_deref();
-                if chapter != last {
-                    writeln!(
-                        writer,
-                        "<h2>{}</h2>",
-                        html_escape::encode_text(chapter.unwrap_or("Transcript"))
-                    )?;
-                    last = chapter;
-                }
+        for track in tracks {
+            if let Some(transcript) = &track.transcript {
                 writeln!(
                     writer,
-                    "<p><a href=\"{}\">{}</a> {}</p>",
-                    link(&entry.id, segment.start),
-                    timestamp(segment.start),
-                    html_escape::encode_text(&segment.text)
+                    "<p>Language: {}</p>",
+                    html_escape::encode_text(&transcript.language)
                 )?;
+                let mut last = None;
+                for segment in &transcript.segments {
+                    let chapter = segment.chapter_title.as_deref().unwrap_or("Transcript");
+                    if Some(chapter) != last {
+                        writeln!(writer, "<h2>{}</h2>", html_escape::encode_text(chapter))?;
+                        last = Some(chapter);
+                    }
+                    let link = track.link(segment.start);
+                    let time = timestamp(segment.start);
+                    let text = html_escape::encode_text(&segment.text);
+                    if link.is_empty() {
+                        writeln!(writer, "<p>{time} {text}</p>")?;
+                    } else {
+                        writeln!(
+                            writer,
+                            "<p><a href=\"{}\">{time}</a> {text}</p>",
+                            html_escape::encode_double_quoted_attribute(&link)
+                        )?;
+                    }
+                }
             }
         }
         writeln!(writer, "</details>")?;

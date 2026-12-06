@@ -10,19 +10,19 @@ use rayon::prelude::*;
 use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
-use ytsled::transcripts::{Chunk, Chunking, Transcript};
+use ytsled::transcripts::{Chunk, Chunking, Transcript, normalize_language, subtitle_name};
 
 use crate::{
     cli::Format,
-    db::{self, Archive, Video},
+    db::{self, Archive},
     metadata::{Metadata, subtitle_sidecar},
-    ytdlp::valid_upload_date,
 };
 
 pub(crate) struct CleanOptions {
     pub format: Format,
     pub timestamps: bool,
     pub chunking: Option<Chunking>,
+    pub language: Option<String>,
 }
 
 pub(crate) fn clean_directory(
@@ -39,7 +39,16 @@ pub(crate) fn clean_directory(
             return Ok(0);
         }
         let entry = entry.with_context(|| format!("walking {}", input.display()))?;
-        if entry.file_type().is_file() && is_subtitle(entry.path()) {
+        if entry.file_type().is_file()
+            && is_subtitle(entry.path())
+            && options.language.as_deref().is_none_or(|language| {
+                entry
+                    .path()
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| normalize_language(subtitle_name(name).1) == language)
+            })
+        {
             subtitles.push(entry.into_path());
         }
     }
@@ -91,35 +100,7 @@ pub(crate) fn clean_directory(
                         write_record(writer, &document.transcript)?;
                     }
                 }
-                let video = Video {
-                    id: document.transcript.video_id.clone(),
-                    title: Some(document.transcript.title.clone()),
-                    channel_id: document.metadata.channel_id.clone(),
-                    upload_date: document
-                        .metadata
-                        .upload_date
-                        .clone()
-                        .filter(|date| valid_upload_date(date)),
-                    duration: document
-                        .metadata
-                        .duration
-                        .map(|seconds| seconds.round() as i64),
-                    url: String::new(),
-                    unavailable: false,
-                };
-                archive.record_download(&video, None)?;
-                db::save_metadata(&transaction, &video.id, &document.metadata)?;
-                db::index_transcript(
-                    &transaction,
-                    &document.transcript,
-                    video.channel_id.as_deref(),
-                )?;
-                for path in [Some(source), document.sidecar.as_ref()]
-                    .into_iter()
-                    .flatten()
-                {
-                    db::record_file(&transaction, &video.id, path)?;
-                }
+                document.index(&archive, source)?;
                 count += 1;
             }
         }
@@ -153,22 +134,52 @@ pub(crate) fn filename_metadata(stem: &str) -> Option<(&str, &str)> {
     (!id.is_empty() && (suffix.is_empty() || suffix.starts_with('.'))).then_some((id, title))
 }
 
-struct Document {
+pub(crate) struct Document {
     transcript: Transcript,
     chunks: Option<Vec<Chunk>>,
     metadata: Metadata,
     sidecar: Option<PathBuf>,
 }
 
-fn read_document(path: &Path, chunking: Option<Chunking>) -> Result<Document> {
+impl Document {
+    pub fn index(&self, archive: &Archive, source: &Path) -> Result<()> {
+        let video = self.metadata.video(
+            self.transcript.video_id.clone(),
+            Some(self.transcript.title.clone()),
+        );
+        archive.record_download(&video, None)?;
+        db::save_metadata(&archive.connection, &video.id, &self.metadata)?;
+        db::index_transcript(
+            &archive.connection,
+            &self.transcript,
+            video.channel_id.as_deref(),
+        )?;
+        db::record_file(&archive.connection, &video.id, source)?;
+        if let Some(sidecar) = &self.sidecar {
+            db::record_file(&archive.connection, &video.id, sidecar)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn read_document(path: &Path, chunking: Option<Chunking>) -> Result<Document> {
     let name = path
         .file_stem()
         .context("subtitle file has no name")?
         .to_string_lossy();
-    let (id, title) = filename_metadata(&name).unwrap_or((&name, &name));
+    let (metadata, sidecar) = subtitle_sidecar(path)?;
+    let (stem, code) = subtitle_name(&name);
+    let stem = if crate::library::is_media(Path::new(stem)) {
+        Path::new(stem)
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or(stem)
+    } else {
+        stem
+    };
+    let (id, title) = filename_metadata(stem).unwrap_or((stem, stem));
     let captions =
         fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let (metadata, sidecar) = subtitle_sidecar(path)?;
     let mut transcript = Transcript::from_captions(
         metadata
             .id
@@ -184,11 +195,13 @@ fn read_document(path: &Path, chunking: Option<Chunking>) -> Result<Document> {
         "no caption cues in {}",
         path.display()
     );
+    transcript.language = normalize_language(code);
     let chapters = metadata.chapters();
     transcript.align_chapters(&chapters);
     let chunks = chunking.map(|chunking| {
         let mut chunks = chunking.split(&transcript.video_id, &transcript.title, &captions);
         for chunk in &mut chunks {
+            chunk.language.clone_from(&transcript.language);
             chunk.chapter_title =
                 ytsled::chapters::title_at(&chapters, chunk.start).map(str::to_owned);
         }
@@ -202,8 +215,17 @@ fn read_document(path: &Path, chunking: Option<Chunking>) -> Result<Document> {
     })
 }
 
-pub(crate) fn write_video(output: &Path, transcript: &Transcript) -> Result<PathBuf> {
-    let path = output.join(format!("{}.jsonl", video_file_stem(&transcript.video_id)));
+pub(crate) fn write_video(
+    output: &Path,
+    transcript: &Transcript,
+    with_language: bool,
+) -> Result<PathBuf> {
+    let mut stem = video_file_stem(&transcript.video_id);
+    if with_language {
+        stem.push('.');
+        stem.push_str(&video_file_stem(&transcript.language));
+    }
+    let path = output.join(format!("{stem}.jsonl"));
     write_atomic(&path, |writer| write_record(writer, transcript))?;
     Ok(path)
 }
@@ -273,7 +295,8 @@ pub(crate) fn write_atomic(
 fn write_atomic_if(path: &Path, write: impl FnOnce(&mut dyn Write) -> Result<bool>) -> Result<()> {
     let parent = path
         .parent()
-        .context("output file has no parent directory")?;
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     let mut temporary =
         NamedTempFile::new_in(parent).with_context(|| format!("staging {}", path.display()))?;

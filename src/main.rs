@@ -1,5 +1,6 @@
 mod cli;
 mod db;
+mod doctor;
 mod downloader;
 mod exporter;
 mod ingest;
@@ -7,9 +8,12 @@ mod library;
 mod mcp;
 mod metadata;
 mod nfo;
+mod pack;
+mod reindex;
 mod search;
 #[cfg(feature = "semantic")]
 mod semantic;
+mod transcribe;
 mod tui;
 mod watch;
 mod wiki;
@@ -22,7 +26,7 @@ use clap::Parser;
 use tokio_util::sync::CancellationToken;
 
 use cli::{Cli, Command};
-use ytsled::transcripts::Chunking;
+use ytsled::transcripts::{Chunking, normalize_language};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -71,7 +75,18 @@ async fn run(cli: Cli, shutdown: CancellationToken) -> Result<()> {
             .context("joining the archive import")??;
             tracing::info!(count, "imported archive IDs");
         }
-        Command::Ingest { file_path, nfo } => {
+        Command::Ingest {
+            file_path,
+            nfo,
+            transcribe_cmd,
+        } => {
+            if let Some(template) = &transcribe_cmd {
+                let transcriber = transcribe::Transcriber::parse(template)?;
+                tokio::select! {
+                    _ = shutdown.cancelled() => return Ok(()),
+                    result = transcriber.captions(&file_path) => { result?; }
+                }
+            }
             tokio::task::spawn_blocking(move || ingest::ingest(&cli.database, &file_path, nfo))
                 .await
                 .context("joining the ingest hook")??;
@@ -83,6 +98,7 @@ async fn run(cli: Cli, shutdown: CancellationToken) -> Result<()> {
             timestamps,
             chunk_words,
             chunk_overlap,
+            lang,
         } => {
             let chunking = chunk_words
                 .map(|words| {
@@ -103,6 +119,7 @@ async fn run(cli: Cli, shutdown: CancellationToken) -> Result<()> {
                         format,
                         timestamps,
                         chunking,
+                        language: lang.as_deref().map(normalize_language),
                     },
                     &shutdown,
                 )
@@ -115,12 +132,20 @@ async fn run(cli: Cli, shutdown: CancellationToken) -> Result<()> {
         Command::Search {
             query,
             channel,
+            lang,
             limit,
             json,
             semantic,
         } => {
             let results = tokio::task::spawn_blocking(move || {
-                search::find(&cli.database, &query, channel.as_deref(), limit, semantic)
+                search::find(
+                    &cli.database,
+                    &query,
+                    channel.as_deref(),
+                    lang.as_deref().map(normalize_language).as_deref(),
+                    limit,
+                    semantic,
+                )
             })
             .await??;
             if json {
@@ -134,25 +159,62 @@ async fn run(cli: Cli, shutdown: CancellationToken) -> Result<()> {
                         .as_deref()
                         .map_or_else(String::new, |chapter| format!(" · {chapter}"));
                     println!(
-                        "{}  {}{chapter}\n  {}\n  {}\n",
-                        hit.timestamp, hit.title, hit.snippet, hit.url
+                        "{}  {} [{}]{chapter}\n  {}\n  {}\n",
+                        hit.timestamp, hit.title, hit.language, hit.snippet, hit.url
                     );
                 }
             }
         }
         Command::Mcp => mcp::serve(&cli.database).await?,
-        Command::Watch { config, init } => watch::run(cli.database, config, init, shutdown).await?,
+        Command::Watch {
+            config,
+            init,
+            ytdlp_args,
+            transcribe_cmd,
+        } => {
+            watch::run(
+                cli.database,
+                config,
+                init,
+                ytdlp_args,
+                transcribe_cmd,
+                shutdown,
+            )
+            .await?;
+        }
         Command::ExportNfo { input } => {
             let count =
                 tokio::task::spawn_blocking(move || nfo::export_directory(&input)).await??;
             tracing::info!(count, "exported NFO files");
         }
-        Command::ExportWiki { output, format } => {
+        Command::ExportWiki {
+            output,
+            format,
+            lang,
+        } => {
             tokio::task::spawn_blocking(move || {
                 let db = db::Archive::read(&cli.database)?;
-                wiki::export(&library::entries(&db, None, true)?, &output, format)
+                let lang = lang.as_deref().map(normalize_language);
+                wiki::export(
+                    &library::tracks(&db, None, None, lang.as_deref(), true)?,
+                    &output,
+                    format,
+                )
             })
             .await??;
+        }
+        Command::Doctor { json } => doctor::run(&cli.database, json).await?,
+        Command::Reindex { archive_dir } => {
+            tokio::task::spawn_blocking(move || {
+                reindex::run(&cli.database, &archive_dir, &shutdown)
+            })
+            .await
+            .context("joining the archive reindex")??;
+        }
+        Command::Pack(args) => {
+            tokio::task::spawn_blocking(move || pack::run(&cli.database, args))
+                .await
+                .context("joining the context pack export")??;
         }
         Command::Stats { json } => {
             let stats = tokio::task::spawn_blocking(move || {

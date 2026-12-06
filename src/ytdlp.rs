@@ -18,6 +18,7 @@ use crate::{db::Video, metadata::Metadata};
 
 pub(crate) struct YtDlp {
     executable: PathBuf,
+    extra: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -88,6 +89,8 @@ struct VideoDetails {
     tags: Option<Vec<String>>,
     chapters: Option<Vec<ytsled::chapters::Chapter>>,
     webpage_url: Option<String>,
+    extractor: Option<String>,
+    extractor_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -103,15 +106,19 @@ impl Track {
 }
 
 pub(crate) struct Caption {
-    language: String,
+    pub language: String,
     automatic: bool,
     native: bool,
     pub data: Option<String>,
 }
 
 impl YtDlp {
-    pub fn new(executable: PathBuf) -> Self {
-        Self { executable }
+    pub fn new(executable: PathBuf, extra: Option<&str>) -> Result<Self> {
+        let extra = extra
+            .map(|args| shlex::split(args).context("invalid quoting in --ytdlp-args"))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self { executable, extra })
     }
 
     pub async fn catalog(&self, url: &str, max: Option<usize>) -> Result<Vec<Video>> {
@@ -136,6 +143,7 @@ impl YtDlp {
         &self,
         video: &mut Video,
         language: &str,
+        prefer_any_track_to_transcribing: bool,
     ) -> Result<(Metadata, Option<Caption>)> {
         ensure!(!video.url.is_empty(), "playlist entry has no video URL");
         let details: VideoDetails = timeout(
@@ -174,48 +182,59 @@ impl YtDlp {
             description: details.description,
             tags: details.tags,
             chapters: details.chapters,
-            webpage_url: details.webpage_url,
+            webpage_url: details
+                .webpage_url
+                .or_else(|| Some(video.url.clone()).filter(|url| !url.is_empty())),
+            extractor: details.extractor,
+            extractor_key: details.extractor_key,
         };
 
-        for (automatic, tracks) in [
+        let sets = [
             (false, details.subtitles),
             (true, details.automatic_captions),
-        ] {
-            let selected = tracks
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|(code, tracks)| {
-                    !tracks.is_empty()
-                        && (code.eq_ignore_ascii_case(language)
-                            || code.get(..language.len()).is_some_and(|prefix| {
-                                prefix.eq_ignore_ascii_case(language)
-                                    && matches!(
-                                        code.as_bytes().get(language.len()),
-                                        Some(b'-' | b'_')
-                                    )
-                            }))
-                })
-                .min_by_key(|(code, _)| !code.eq_ignore_ascii_case(language));
-            if let Some((language, mut tracks)) = selected {
-                let index = ["vtt", "srt"]
-                    .into_iter()
-                    .find_map(|extension| {
-                        tracks
-                            .iter()
-                            .rposition(|track| track.ext.as_deref() == Some(extension))
+        ];
+        for preferred in [true, false] {
+            if !preferred && !prefer_any_track_to_transcribing {
+                break;
+            }
+            for (automatic, tracks) in &sets {
+                let selected = tracks
+                    .iter()
+                    .flat_map(|tracks| tracks.iter())
+                    .filter(|(code, tracks)| {
+                        !tracks.is_empty()
+                            && (!preferred
+                                || code.eq_ignore_ascii_case(language)
+                                || code.get(..language.len()).is_some_and(|prefix| {
+                                    prefix.eq_ignore_ascii_case(language)
+                                        && matches!(
+                                            code.as_bytes().get(language.len()),
+                                            Some(b'-' | b'_')
+                                        )
+                                }))
                     })
-                    .unwrap_or(tracks.len() - 1);
-                let track = tracks.swap_remove(index);
-                let native = track.native();
-                return Ok((
-                    metadata,
-                    Some(Caption {
-                        language,
-                        automatic,
-                        native,
-                        data: track.data.filter(|_| native),
-                    }),
-                ));
+                    .min_by_key(|(code, _)| !code.eq_ignore_ascii_case(language));
+                if let Some((language, tracks)) = selected {
+                    let track = ["vtt", "srt"]
+                        .into_iter()
+                        .find_map(|extension| {
+                            tracks
+                                .iter()
+                                .rfind(|track| track.ext.as_deref() == Some(extension))
+                        })
+                        .or_else(|| tracks.last())
+                        .context("caption track has no formats")?;
+                    let native = track.native();
+                    return Ok((
+                        metadata,
+                        Some(Caption {
+                            language: language.clone(),
+                            automatic: *automatic,
+                            native,
+                            data: track.data.clone().filter(|_| native),
+                        }),
+                    ));
+                }
             }
         }
         Ok((metadata, None))
@@ -313,6 +332,7 @@ impl YtDlp {
                 "--socket-timeout",
                 "30",
             ])
+            .args(&self.extra)
             .stdin(Stdio::null())
             .kill_on_drop(true);
         command

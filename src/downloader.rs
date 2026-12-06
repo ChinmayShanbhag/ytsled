@@ -7,14 +7,16 @@ use tokio::{
     task::{JoinSet, spawn_blocking},
 };
 use tokio_util::sync::CancellationToken;
-use ytsled::transcripts::Transcript;
+use ytsled::transcripts::{Transcript, normalize_language};
 
 use crate::{
     cli::SyncArgs,
     db::{self, Archive, SkipReason, Video},
     exporter,
+    ingest::caption_language,
     metadata::Metadata,
     nfo,
+    transcribe::Transcriber,
     ytdlp::YtDlp,
 };
 
@@ -25,12 +27,14 @@ struct Downloader {
     media: bool,
     nfo: bool,
     cutoff: Option<String>,
+    transcriber: Option<Transcriber>,
 }
 
 #[derive(Default)]
 struct Downloaded {
     metadata: Metadata,
-    transcript: Option<Transcript>,
+    transcripts: Vec<Transcript>,
+    subtitle_paths: Vec<PathBuf>,
     media: Option<PathBuf>,
     skipped: Option<SkipReason>,
 }
@@ -52,7 +56,13 @@ pub(crate) async fn sync(
         output.to_str().is_some(),
         "output path must be UTF-8 for the SQLite archive"
     );
-    let yt_dlp = YtDlp::new(args.yt_dlp);
+    let yt_dlp = YtDlp::new(args.yt_dlp, args.ytdlp_args.as_deref())?;
+    let transcriber = args
+        .transcribe_cmd
+        .as_deref()
+        .map(Transcriber::parse)
+        .transpose()?;
+    let retry_no_captions = transcriber.is_some();
     let catalog = tokio::select! {
         biased;
         _ = shutdown.cancelled() => return Ok(()),
@@ -62,7 +72,12 @@ pub(crate) async fn sync(
     let (archive, pending, cutoff) = spawn_blocking(move || {
         let mut archive = Archive::open(&database)?;
         let cutoff = args.since.map(|days| archive.cutoff(days)).transpose()?;
-        let pending = archive.stage(catalog, cutoff.as_deref(), Some(&args.url))?;
+        let pending = archive.stage(
+            catalog,
+            cutoff.as_deref(),
+            Some(&args.url),
+            retry_no_captions,
+        )?;
         Ok::<_, anyhow::Error>((archive, pending, cutoff))
     })
     .await
@@ -74,6 +89,7 @@ pub(crate) async fn sync(
         media: args.media,
         nfo: args.nfo,
         cutoff,
+        transcriber,
     });
     tracing::info!(
         total,
@@ -143,7 +159,10 @@ impl Downloader {
                 ..Downloaded::default()
             });
         }
-        let (metadata, caption) = self.yt_dlp.resolve(video, &self.language).await?;
+        let (metadata, caption) = self
+            .yt_dlp
+            .resolve(video, &self.language, self.transcriber.is_some())
+            .await?;
         let skipped = if video.unavailable {
             Some(SkipReason::Unavailable)
         } else if self.cutoff.as_deref().is_some_and(|cutoff| {
@@ -163,31 +182,8 @@ impl Downloader {
                 ..Downloaded::default()
             });
         }
-        let transcript = if let Some(mut caption) = caption {
-            let data = match caption.data.take() {
-                Some(data) => data,
-                None => self.yt_dlp.download_caption(&video.url, &caption).await?,
-            };
-            let id = video.id.clone();
-            let title = video.title.clone().unwrap_or_else(|| id.clone());
-            let chapters = metadata.chapters();
-            Some(
-                spawn_blocking(move || {
-                    let mut transcript = Transcript::from_captions(id, title, &data);
-                    ensure!(
-                        !transcript.segments.is_empty(),
-                        "downloaded subtitle contained no caption cues"
-                    );
-                    transcript.align_chapters(&chapters);
-                    Ok::<_, anyhow::Error>(transcript)
-                })
-                .await
-                .context("joining the subtitle parser")??,
-            )
-        } else {
-            None
-        };
-        let media = if self.media {
+        let needs_transcription = caption.is_none() && self.transcriber.is_some();
+        let media = if self.media || needs_transcription {
             Some(
                 self.yt_dlp
                     .download_media(
@@ -200,21 +196,61 @@ impl Downloader {
         } else {
             None
         };
-        let skipped = transcript.is_none().then_some(SkipReason::NoCaptions);
+        let mut captions = Vec::new();
+        let mut subtitle_paths = Vec::new();
+        if let Some(mut caption) = caption {
+            let data = match caption.data.take() {
+                Some(data) => data,
+                None => self.yt_dlp.download_caption(&video.url, &caption).await?,
+            };
+            captions.push((normalize_language(&caption.language), data));
+        } else if let (Some(transcriber), Some(media)) = (&self.transcriber, &media) {
+            subtitle_paths = transcriber.captions(media).await?;
+            for path in &subtitle_paths {
+                let data = tokio::fs::read_to_string(path)
+                    .await
+                    .with_context(|| format!("reading transcribed subtitle {}", path.display()))?;
+                captions.push((caption_language(path, media), data));
+            }
+        }
+        let id = video.id.clone();
+        let title = video.title.clone().unwrap_or_else(|| id.clone());
+        let chapters = metadata.chapters();
+        let transcripts = spawn_blocking(move || {
+            captions
+                .into_iter()
+                .map(|(language, data)| {
+                    let mut transcript =
+                        Transcript::from_captions(id.clone(), title.clone(), &data);
+                    ensure!(
+                        !transcript.segments.is_empty(),
+                        "subtitle track {language} contained no caption cues"
+                    );
+                    transcript.language = language;
+                    transcript.align_chapters(&chapters);
+                    Ok(transcript)
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .await
+        .context("joining the subtitle parser")??;
+        let skipped = transcripts.is_empty().then_some(SkipReason::NoCaptions);
         Ok(Downloaded {
             metadata,
-            transcript,
+            transcripts,
+            subtitle_paths,
             media,
             skipped,
         })
     }
 
     fn commit(&self, archive: &Archive, video: &Video, downloaded: Downloaded) -> Result<bool> {
-        let output = downloaded
-            .transcript
-            .as_ref()
-            .map(|transcript| exporter::write_video(&self.output, transcript))
-            .transpose()?;
+        let outputs = downloaded
+            .transcripts
+            .iter()
+            .enumerate()
+            .map(|(index, transcript)| exporter::write_video(&self.output, transcript, index != 0))
+            .collect::<Result<Vec<_>>>()?;
         let nfo_path = if self.nfo
             && !matches!(
                 downloaded.skipped,
@@ -238,19 +274,21 @@ impl Downloader {
         };
         let transaction = archive.connection.unchecked_transaction()?;
         db::save_metadata(&transaction, &video.id, &downloaded.metadata)?;
-        if let Some(transcript) = &downloaded.transcript {
+        for transcript in &downloaded.transcripts {
             db::index_transcript(&transaction, transcript, video.channel_id.as_deref())?;
         }
-        for path in [&output, &downloaded.media, &nfo_path]
-            .into_iter()
-            .flatten()
+        for path in outputs
+            .iter()
+            .chain(&downloaded.subtitle_paths)
+            .chain(downloaded.media.iter())
+            .chain(nfo_path.iter())
         {
             db::record_file(&transaction, &video.id, path)?;
         }
         if let Some(reason) = downloaded.skipped {
             archive.skip(video, reason)?;
         } else {
-            archive.complete(video, output.as_deref())?;
+            archive.complete(video, outputs.first().map(PathBuf::as_path))?;
         }
         transaction.commit()?;
         Ok(downloaded.skipped.is_some())

@@ -178,6 +178,94 @@ fn compile_ytdlp_fixture(directory: &Path) -> Result<std::path::PathBuf> {
 }
 
 #[test]
+fn forwards_quoted_args_and_transcribes_only_when_tracks_are_missing() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let fixture = compile_ytdlp_fixture(dir)?;
+    let executable = fixture.to_string_lossy().replace('\\', "/");
+    let template = format!("'{executable}' --transcribe-test {{input}} --out-prefix {{output}}");
+    let mut command = cli(dir);
+    command
+        .args(["sync", "https://example.test/transcribe", "--yt-dlp"])
+        .arg(&fixture);
+    check_success(&command.output()?)?;
+    let db = Connection::open(dir.join("ytsled.db"))?;
+    let get_status = || {
+        db.query_row(
+            "SELECT status FROM videos WHERE id = 'missing'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+    };
+    assert_eq!(get_status()?, "skipped");
+    check_success(
+        &command
+            .args([
+                "--transcribe-cmd",
+                &template,
+                "--ytdlp-args",
+                "--proxy 'http://proxy.test/value with spaces'",
+            ])
+            .env("YTSLED_CHECK_ARGS", "yes")
+            .output()?,
+    )?;
+    assert_eq!(get_status()?, "completed");
+    assert!(dir.join("transcripts/media/video-missing.es.vtt").is_file());
+
+    fs::write(dir.join("Local file [a1].wav"), "media")?;
+    check_success(
+        &cli(dir)
+            .args([
+                "ingest",
+                "Local file [a1].wav",
+                "--transcribe-cmd",
+                &template,
+            ])
+            .output()?,
+    )?;
+    check_success(
+        &cli(dir)
+            .args([
+                "ingest",
+                "Local file [a1].wav",
+                "--transcribe-cmd",
+                "missing-program {input}",
+            ])
+            .output()?,
+    )?;
+    let output = cli(dir)
+        .args(["search", "testimony", "--lang", "es", "--json"])
+        .output()?;
+    check_success(&output)?;
+    let hits: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(hits.as_array().map(Vec::len), Some(2));
+    assert!(
+        hits.as_array()
+            .into_iter()
+            .flatten()
+            .any(|hit| hit["url"] == "https://vimeo.com/missing#t=4s")
+    );
+
+    let config = format!(
+        "ytdlp_args = \"--proxy 'http://proxy.test/value with spaces'\"\ntranscribe_cmd = {}\n\
+        [[channels]]\nurl = \"https://example.test/transcribe\"\nyt_dlp = {}\n",
+        serde_json::to_string(&template)?,
+        serde_json::to_string(&executable)?
+    );
+    fs::write(dir.join("watch.toml"), config)?;
+    check_success(
+        &cli(dir)
+            .args(["--database", "watch.db", "watch", "--config", "watch.toml"])
+            .env("YTSLED_CHECK_ARGS", "yes")
+            .output()?,
+    )?;
+    let data = fs::read_to_string(dir.join("transcripts/watch-1/transcripts.jsonl"))?;
+    let transcript: Transcript = serde_json::from_str(&data)?;
+    assert_eq!(transcript.language, "es");
+    Ok(())
+}
+
+#[test]
 fn runs_watchlist_exports_and_tracks_videos_shared_by_sources() -> Result<()> {
     let sandbox = tempfile::tempdir()?;
     let directory = sandbox.path();

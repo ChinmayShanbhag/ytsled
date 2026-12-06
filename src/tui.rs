@@ -30,6 +30,7 @@ struct Item {
     video: Option<String>,
     channel: Option<String>,
     retry_url: Option<String>,
+    search_hit: Option<(String, String)>,
 }
 
 struct App {
@@ -190,22 +191,28 @@ impl App {
                 video: None,
                 channel: None,
                 retry_url: None,
+                search_hit: None,
             }];
             rows.extend(library::channels(db)?.into_iter().map(|channel| Item {
                 label: format!("{} · {}", channel.name, channel.videos),
                 video: None,
                 channel: Some(channel.name),
                 retry_url: None,
+                search_hit: None,
             }));
             rows
         } else if self.tab == 1 && !self.query.trim().is_empty() {
-            search::lexical(db, &self.query, self.channel.as_deref(), 100)?
+            search::lexical(db, &self.query, self.channel.as_deref(), None, 100)?
                 .into_iter()
                 .map(|hit| Item {
-                    label: format!("{}  {}  {}", hit.timestamp, hit.title, hit.snippet),
+                    label: format!(
+                        "{}  {} [{}]  {}",
+                        hit.timestamp, hit.title, hit.language, hit.snippet
+                    ),
                     video: Some(hit.video_id),
                     channel: None,
                     retry_url: None,
+                    search_hit: Some((hit.language, hit.url)),
                 })
                 .collect()
         } else {
@@ -225,6 +232,7 @@ impl App {
                     video: Some(entry.id),
                     channel: entry.channel,
                     retry_url: (entry.status == "failed").then_some(entry.url).flatten(),
+                    search_hit: None,
                 })
                 .collect()
         };
@@ -233,15 +241,23 @@ impl App {
 
     fn update_preview(&mut self, db: &Connection) -> Result<()> {
         self.preview.clear();
-        let Some(id) = self
-            .items
-            .get(self.selected)
-            .and_then(|item| item.video.as_deref())
-        else {
+        let Some(item) = self.items.get(self.selected) else {
             return Ok(());
         };
-        if let Some(transcript) = library::transcript(db, id)? {
+        let Some(id) = item.video.as_deref() else {
+            return Ok(());
+        };
+        let language = item
+            .search_hit
+            .as_ref()
+            .map(|(language, _)| language.as_str());
+        if let Some(transcript) = library::transcript(db, id, language)? {
             use std::fmt::Write;
+            if let Some((_, url)) = &item.search_hit
+                && !url.is_empty()
+            {
+                writeln!(self.preview, "{url}\n")?;
+            }
             for segment in transcript.segments.iter().take(24) {
                 writeln!(
                     self.preview,

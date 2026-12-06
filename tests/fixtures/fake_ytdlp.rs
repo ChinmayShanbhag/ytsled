@@ -13,7 +13,36 @@ fn main() -> io::Result<ExitCode> {
             ))
     };
 
-    if has("--flat-playlist") && output("--")?.ends_with("/demo") {
+    if has("--version") {
+        println!("2026.12.05");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if has("--transcribe-test") {
+        let input = std::path::Path::new(output("--transcribe-test")?);
+        if !input.is_file() {
+            return Err(io::Error::other(
+                "transcriber did not get a single input path",
+            ));
+        }
+        let name = output("--out-prefix")?;
+        fs::write(
+            format!("{name}.es.vtt"),
+            "WEBVTT\n\n00:04.000 --> 00:05.000\nfallback test testimony\n",
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if env::var("YTSLED_CHECK_ARGS").as_deref() == Ok("yes")
+        && output("--proxy")? != "http://proxy.test/value with spaces"
+    {
+        return Err(io::Error::other("quoted yt-dlp argument was split"));
+    }
+
+    if has("--flat-playlist") && output("--")?.ends_with("/transcribe") {
+        print!(
+            "{}",
+            r#"{"id":"fallback-set","entries":[{"id":"missing","url":"https://example.test/missing"}]}"#
+        );
+    } else if has("--flat-playlist") && output("--")?.ends_with("/demo") {
         print!(
             "{}",
             r#"{"id":"demo-playlist","title":"Demo playlist","entries":[{"id":"demo","title":"Demo playlist","url":"https://example.test/demo-video"}]}"#
@@ -105,6 +134,12 @@ fn main() -> io::Result<ExitCode> {
                 print!(
                     "{}",
                     r#"{"upload_date":"20000101","subtitles":{"en":[{"ext":"vtt","data":"WEBVTT\n\n00:00.000 --> 00:01.000\nOld captions\n"}]}}"#
+                );
+            }
+            Some("missing") => {
+                print!(
+                    "{}",
+                    r#"{"id":"missing","title":"No subtitles","extractor":"vimeo","webpage_url":"https://vimeo.com/missing"}"#
                 );
             }
             Some("recover") => {
