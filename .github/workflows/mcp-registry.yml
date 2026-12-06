@@ -1,0 +1,98 @@
+name: MCP Registry
+
+on:
+  workflow_call:
+    inputs:
+      bundles:
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      bundles:
+        description: Publish bundles from the existing GitHub release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    name: Prepare release bundles
+    if: inputs.bundles
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build and attach MCP bundles to the existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(jq -r .version server.json)"
+          gh release download "$tag" --pattern 'ytsled-*.tar.gz' --pattern 'ytsled-*.zip' --dir archives
+          python3 scripts/mcp_release_bundles.py archives bundles
+          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.assets')
+          for asset in bundles/*.mcpb; do
+            name=$(basename "$asset")
+            digest=$(jq -r --arg name "$name" '.[] | select(.name == $name) | .digest' <<< "$assets")
+            if [[ -z "$digest" ]]; then
+              gh release upload "$tag" "$asset"
+            elif [[ "$digest" != "sha256:$(sha256sum "$asset" | cut -d ' ' -f 1)" ]]; then
+              echo "The existing $name does not match the generated bundle." >&2
+              exit 1
+            fi
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mcp-bundle-manifest
+          path: bundles/server.json
+          if-no-files-found: error
+
+  publish:
+    name: Publish manifest
+    needs: bundle
+    if: ${{ !cancelled() && (needs.bundle.result == 'success' || needs.bundle.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        if: inputs.bundles
+        with:
+          name: mcp-bundle-manifest
+          path: bundles
+      - name: Install the MCP Publisher CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.8.21 --repo modelcontextprotocol/registry \
+            --pattern mcp-publisher_linux_amd64.tar.gz --dir "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"
+          echo 'ca2e5b24e8fc2718be4bb58ab086b39b7d60c79840c24b2057bc3f36d6ab2a59  mcp-publisher_linux_amd64.tar.gz' | sha256sum --check
+          tar -xzf mcp-publisher_linux_amd64.tar.gz mcp-publisher
+      - name: Wait for the matching crate to become public
+        if: ${{ !inputs.bundles }}
+        run: |
+          version=$(jq -r .version server.json)
+          for attempt in {1..20}; do
+            if curl --silent --fail "https://index.crates.io/yt/sl/ytsled" |
+              jq -se --arg version "$version" 'any(.[]; .vers == $version and (.yanked | not))' >/dev/null; then
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "Publish ytsled $version to crates.io before rerunning this job." >&2
+          exit 1
+      - name: Publish server manifest
+        env:
+          MANIFEST: ${{ inputs.bundles && 'bundles/server.json' || 'server.json' }}
+        run: |
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher" publish "$MANIFEST"

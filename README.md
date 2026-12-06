@@ -181,7 +181,7 @@ Semantic builds use FastEmbed with the AllMiniLM-L6-v2 model and fuse cosine sim
 
 The server exposes `search_archive`, `get_transcript`, `list_channels`, and `archive_stats`. Pass `lang` to either transcript tool to select a language.
 
-MCP Registry ID `mcp-name: io.github.chinmayshanbhag/ytsled`.
+MCP Registry ID `mcp-name: io.github.ChinmayShanbhag/ytsled`.
 
 ### Run a watchlist
 

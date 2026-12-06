@@ -11,6 +11,7 @@ Proposed entry for a Related Projects section. The wiki currently routes contrib
 ## MCP directories
 
 - The [official MCP Registry](https://registry.modelcontextprotocol.io/) accepts `server.json` from the tag workflow once the matching crate is public. The [reference servers repository](https://github.com/modelcontextprotocol/servers/blob/main/CONTRIBUTING.md) limits pull requests to maintainers.
+- The MCP namespace uses the exact GitHub owner casing. To publish a release through its GitHub assets instead of its crate, dispatch the MCP Registry workflow with `bundles` enabled. The job packages the existing archives as MCP bundles and publishes a manifest with their SHA-256 checksums.
 - [Awesome MCP Servers](https://github.com/punkpeye/awesome-mcp-servers/blob/main/CONTRIBUTING.md) requires a backlink from this repository to its [Glama listing](https://glama.ai/mcp/servers) before submission.
 - `smithery.yaml` describes the local stdio command in Smithery’s legacy format. [Smithery retired its publishing CLI and managed hosting](https://www.smithery.ai/future).
 

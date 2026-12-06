@@ -12,7 +12,7 @@ RUN cargo build --release --locked --bin ytsled \
 FROM debian:trixie-slim
 ARG TARGETARCH
 LABEL org.opencontainers.image.source="https://github.com/ChinmayShanbhag/ytsled" \
-      io.modelcontextprotocol.server.name="io.github.chinmayshanbhag/ytsled"
+      io.modelcontextprotocol.server.name="io.github.ChinmayShanbhag/ytsled"
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates ffmpeg python3 \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o 10001 -g 10001 /data

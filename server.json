@@ -1,6 +1,6 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.chinmayshanbhag/ytsled",
+  "name": "io.github.ChinmayShanbhag/ytsled",
   "title": "ytsled",
   "description": "Search local video transcripts and retrieve timestamped captions, chapters, and archive statistics.",
   "repository": {

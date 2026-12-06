@@ -42,6 +42,9 @@ jobs:
               package.get("version") != version for package in server["packages"]
           ):
               raise SystemExit("MCP manifest version must match Cargo.toml")
+          name = f"io.github.{os.environ['GITHUB_REPOSITORY']}"
+          if server["name"] != name or f"mcp-name: {name}" not in Path("README.md").read_text(encoding="utf-8"):
+              raise SystemExit("MCP manifest and README must use the case-sensitive GitHub repository name")
 
           targets = [
               ("windows-2025", "x86_64-pc-windows-msvc", "zip", "off"),
@@ -268,38 +271,8 @@ jobs:
 
   publish-mcp:
     name: Publish to the official MCP Registry
-    needs: [metadata, publish-github]
-    runs-on: ubuntu-24.04
+    needs: publish-github
     permissions:
-      contents: read
+      contents: write
       id-token: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Install the MCP Publisher CLI
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release download v1.8.21 --repo modelcontextprotocol/registry \
-            --pattern mcp-publisher_linux_amd64.tar.gz --dir "$RUNNER_TEMP"
-          cd "$RUNNER_TEMP"
-          echo 'ca2e5b24e8fc2718be4bb58ab086b39b7d60c79840c24b2057bc3f36d6ab2a59  mcp-publisher_linux_amd64.tar.gz' | sha256sum --check
-          tar -xzf mcp-publisher_linux_amd64.tar.gz mcp-publisher
-      - name: Wait for the matching crate to become public
-        env:
-          VERSION: ${{ needs.metadata.outputs.version }}
-        run: |
-          for attempt in {1..20}; do
-            if curl --silent --fail "https://index.crates.io/yt/sl/ytsled" |
-              jq -se --arg version "$VERSION" 'any(.[]; .vers == $version and (.yanked | not))' >/dev/null; then
-              exit 0
-            fi
-            sleep 15
-          done
-          echo "Publish ytsled $VERSION to crates.io before rerunning this job." >&2
-          exit 1
-      - name: Publish server manifest
-        run: |
-          "$RUNNER_TEMP/mcp-publisher" login github-oidc
-          "$RUNNER_TEMP/mcp-publisher" publish server.json
+    uses: ./.github/workflows/mcp-registry.yml
